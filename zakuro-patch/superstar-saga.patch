@@ -578,10 +578,10 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..5511353 100644
+index 301e984..1899bb1 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
-@@ -15,6 +15,9 @@ mod pro_controller;
+@@ -15,13 +15,16 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
@@ -591,6 +591,14 @@ index 301e984..5511353 100644
  mod zig;
  
  use std::path::{Path, PathBuf};
+ use std::time::{Duration, Instant};
+ 
+ use winit::application::ApplicationHandler;
+-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
++use winit::event::{ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+ use winit::keyboard::{KeyCode, PhysicalKey};
+ use winit::window::{Fullscreen, Window, WindowId};
 @@ -67,7 +70,44 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
@@ -636,7 +644,15 @@ index 301e984..5511353 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -130,6 +170,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,6 +161,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         window: None,
+         audio: None,
+         mouse_down: false,
++        finger: None,
+         tilting_from: None,
+         cursor: (0.0, 0.0),
+         last_title_update: Instant::now(),
+@@ -130,6 +171,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
@@ -646,7 +662,7 @@ index 301e984..5511353 100644
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -202,6 +245,33 @@ fn show_folder(folder: &Path) {
+@@ -202,6 +246,33 @@ fn show_folder(folder: &Path) {
  }
  
  /// the system's place for a program's data
@@ -680,7 +696,16 @@ index 301e984..5511353 100644
  fn default_data_dir() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
      let dir = if cfg!(windows) {
-@@ -443,6 +513,12 @@ struct App {
+@@ -425,6 +496,8 @@ struct App {
+     top_shape: settings::TopShape,
+     /// the left button is down, and where the pointer is, in window pixels
+     mouse_down: bool,
++    /// the finger touching a touch screen, the screen's own id for it
++    finger: Option<u64>,
+     /// where the pointer was when the right button went down, it tilts the console while held
+     tilting_from: Option<(f32, f32)>,
+     cursor: (f32, f32),
+@@ -443,6 +516,12 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
@@ -693,7 +718,7 @@ index 301e984..5511353 100644
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -547,7 +623,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +626,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -702,7 +727,37 @@ index 301e984..5511353 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -847,6 +923,18 @@ impl App {
+@@ -614,6 +693,29 @@ impl ApplicationHandler for App {
+                 self.touch();
+                 self.tilt();
+             }
++            // a finger on a touch screen touches the bottom screen like the left button does, the first finger down counts
++            WindowEvent::Touch(Touch { phase, location, id, .. }) => {
++                let position = (location.x as f32, location.y as f32);
++                match phase {
++                    TouchPhase::Started if self.finger.is_none() => {
++                        self.finger = Some(id);
++                        self.cursor = position;
++                        self.mouse_down = !self.pointer_taken(consumed);
++                        self.touch();
++                    }
++                    TouchPhase::Moved if self.finger == Some(id) => {
++                        self.cursor = position;
++                        self.touch();
++                    }
++                    TouchPhase::Ended | TouchPhase::Cancelled if self.finger == Some(id) => {
++                        self.finger = None;
++                        self.cursor = position;
++                        self.mouse_down = false;
++                        self.touch();
++                    }
++                    _ => {}
++                }
++            }
+             WindowEvent::RedrawRequested => self.step(event_loop),
+             _ => {}
+         }
+@@ -847,6 +949,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -721,7 +776,7 @@ index 301e984..5511353 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,9 +946,16 @@ impl App {
+@@ -858,9 +972,16 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -739,7 +794,7 @@ index 301e984..5511353 100644
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
                  _ => {}
-@@ -904,10 +999,29 @@ impl App {
+@@ -904,10 +1025,29 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -772,7 +827,7 @@ index 301e984..5511353 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1150,19 @@ impl App {
+@@ -1036,8 +1176,19 @@ impl App {
          }
      }
  
@@ -792,7 +847,7 @@ index 301e984..5511353 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1174,13 @@ impl App {
+@@ -1049,8 +1200,13 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -807,7 +862,7 @@ index 301e984..5511353 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1196,12 @@ impl App {
+@@ -1066,7 +1222,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -821,7 +876,7 @@ index 301e984..5511353 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1492,9 @@ impl App {
+@@ -1357,7 +1518,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -832,7 +887,7 @@ index 301e984..5511353 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1587,39 @@ impl App {
+@@ -1450,12 +1613,39 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -872,7 +927,7 @@ index 301e984..5511353 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1864,35 @@ impl App {
+@@ -1700,12 +1890,35 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
