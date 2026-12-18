@@ -1,0 +1,32 @@
+Mario & Luigi: Superstar Saga + Bowser's Minions (3DS) on PC
+BRING YOUR OWN GAME
+============================================================
+
+This zip contains NO game files. You need your own decrypted copy of the game,
+dumped from your own 3DS with GodMode9.
+
+1. Double-click "Play Superstar Saga.exe".
+2. Pick your decrypted game (.cia, .3ds, .cci or .cxi).
+3. The first time, it recompiles the game into PC code (about 20 minutes).
+   No questions: if there's no C compiler, it downloads Zig (about 50 MB).
+   After that, every click goes straight to playing.
+
+Controls: a controller works like the 3DS's buttons.
+  Keyboard: arrows = d-pad, X/Z = A/B, S/A = X/Y, Q/W = L/R,
+            Enter = Start, Backspace = Select, mouse = touch screen
+  Esc ........ Zakuro's menu (settings, controls, save states)
+  F5 / F8 .... save state / load state
+  Tab ........ fast forward (held)
+  F2 / F10 ... arrange the two screens
+  F11 ........ full screen on / off
+
+Portable mode (keep everything in this folder, nothing in AppData on C:):
+  Make a new folder named "portable" next to zakuro.exe, then start
+  "Play Superstar Saga.exe".
+
+Source and help:
+  https://github.com/meandmydawgcoco-collab/superstar-saga-pc
+
+Zakuro and 3dsrecomp are by fearkov (MIT, LICENSE-zakuro.txt).
+Mario & Luigi: Superstar Saga + Bowser's Minions is (c) Nintendo.
+Not affiliated with Nintendo.
