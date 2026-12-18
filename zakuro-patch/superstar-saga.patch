@@ -936,10 +936,10 @@ index d3478f8..9e60a98 100644
  fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
 diff --git a/crates/zakuro/src/mlss.rs b/crates/zakuro/src/mlss.rs
 new file mode 100644
-index 0000000..8fe458a
+index 0000000..c0b2f5f
 --- /dev/null
 +++ b/crates/zakuro/src/mlss.rs
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,334 @@
 +//! Mario & Luigi: Superstar Saga + Bowser's Minions (3DS): the one-screen remaster layout.
 +//!
 +//! While exploring, in battles and in story scenes the bottom screen is only a backdrop (black, or a wooden board)
@@ -1065,6 +1065,15 @@ index 0000000..8fe458a
 +        let i = at(x, y);
 +        backdrop(bottom[i], bottom[i + 1], bottom[i + 2])
 +    };
++    // the button grown by GAP pixels walls the flood in, so it can't leak thru a small gap in an outline (a greyed
++    // out button's is broken), then the flood grows back the same to reach the button's edge
++    const GAP: usize = 2;
++    let solid: Vec<bool> = (0..width * height).map(|i| !back(i % width, i / width)).collect();
++    let near = |mask: &[bool], x: usize, y: usize| {
++        let (x0, y0, x1, y1) = (x.saturating_sub(GAP), y.saturating_sub(GAP), (x + GAP).min(width - 1), (y + GAP).min(height - 1));
++        (y0..=y1).any(|ny| (x0..=x1).any(|nx| mask[ny * width + nx]))
++    };
++    let wall: Vec<bool> = (0..width * height).map(|i| near(&solid, i % width, i / width)).collect();
 +    let mut clear = vec![false; width * height];
 +    let mut stack = Vec::new();
 +    for x in 0..width {
@@ -1074,7 +1083,7 @@ index 0000000..8fe458a
 +        stack.extend([(0, y), (width - 1, y)]);
 +    }
 +    while let Some((x, y)) = stack.pop() {
-+        if clear[y * width + x] || !back(x, y) {
++        if clear[y * width + x] || wall[y * width + x] {
 +            continue;
 +        }
 +        clear[y * width + x] = true;
@@ -1082,6 +1091,14 @@ index 0000000..8fe458a
 +        if y > 0 { stack.push((x, y - 1)); }
 +        if x + 1 < width { stack.push((x + 1, y)); }
 +        if y + 1 < height { stack.push((x, y + 1)); }
++    }
++    let flooded = clear.clone();
++    for y in 0..height {
++        for x in 0..width {
++            if !solid[y * width + x] && near(&flooded, x, y) {
++                clear[y * width + x] = true;
++            }
++        }
 +    }
 +    let mut pixels = Vec::with_capacity(width * height * 4);
 +    for y in 0..height {
