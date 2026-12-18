@@ -18,6 +18,7 @@ Controls: a controller works like the 3DS's buttons.
   F5 / F8 .... save state / load state
   Tab ........ fast forward (held)
   F2 / F10 ... arrange the two screens
+  F3 ......... map size over the top screen (Small, Medium, Large, Off)
   F11 ........ full screen on / off
 
 Portable mode (keep everything in this folder, nothing in AppData on C:):

@@ -9,7 +9,8 @@ that wasn't.
 | Feature | How | Key / setting |
 |---|---|---|
 | One-click setup | `Play Superstar Saga.exe`: pick your game once, it recompiles itself, no questions; downloads the free Zig compiler when the PC has none | — |
-| One-screen remaster layout (the default) | while exploring, in battles and in story scenes the top screen shows alone; the bottom screen's buttons (Jump and the other Bros. actions, SAVE, MENU, the R ▶▶ scene skip, GUIDE) are cut out of the wooden board and drawn over the top screen, in the same corner; the menu, the map and anything else that fills the touch screen bring both screens back by themselves | **F2** or the Screens setting |
+| One-screen remaster layout (the default) | while exploring, in battles and in story scenes the top screen shows alone; the bottom screen's buttons (Jump and the other Bros. actions, SAVE, MENU, the R ▶▶ scene skip, GUIDE) are cut out of the wooden board and drawn over the top screen, in the same corner; the map and the board of Bros. moves (Spin, High, Jump, Hammer, Thunder, Fire...) show as a panel at the bottom left, every move clickable, with SAVE, MENU and MOVES / Mini Map along the foot; the menu, shops and anything else that fills the touch screen bring both screens back by themselves | **F2** or the Screens setting |
+| Map size | the map over the top screen: Small, Medium (default), Large or Off (the board of moves still shows, small) | **F3**, Zakuro's menu, RecompLauncher |
 | Clickable buttons on the top screen | clicking a button drawn over the top screen touches the real one on the bottom screen | mouse |
 | Screen layouts | one screen (remaster), top over bottom, side by side, big top + small bottom, top only, bottom only | **F2** or F9 cycles, F10 swaps |
 | Internal resolution 1x-8x | the picture drawn at a multiple of the 3DS's resolution (3x by default) | Esc menu |

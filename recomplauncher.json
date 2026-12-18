@@ -54,7 +54,7 @@
     },
     {
       "id": "layout", "label": "Screens", "group": "Graphics",
-      "help": "How the two 3DS screens are arranged. One screen (remaster) shows the top screen alone while exploring, in battles and in story scenes, with the bottom screen's buttons (Jump, SAVE, MENU, skip) over it to click, and both screens in menus and on the map. F2 changes it while playing.",
+      "help": "How the two 3DS screens are arranged. One screen (remaster) shows the top screen alone while exploring, in battles and in story scenes, with the bottom screen's buttons (Jump, SAVE, MENU, MOVES, skip) over it to click, and the map or the board of Bros. moves drawn small at the bottom left. Both screens come back in menus and shops. F2 changes it while playing.",
       "choices": [
         { "label": "One screen (remaster)", "set": { "layout": "\"remaster\"" } },
         { "label": "Big top, small bottom", "set": { "layout": "\"large_top\"" } },
@@ -63,6 +63,19 @@
         { "label": "Top screen only", "set": { "layout": "\"top_only\"" } }
       ],
       "defaults": { "layout": "\"remaster\"" }
+    },
+    {
+      "id": "map_size",
+      "label": "Map Size",
+      "group": "Graphics",
+      "help": "In the one-screen layout, how big the bottom screen's map shows over the top screen, or Off for no map (the MOVES button and the board of moves stay). F3 changes it while playing.",
+      "choices": [
+        { "label": "Small", "set": { "map_size": "\"small\"" } },
+        { "label": "Medium", "set": { "map_size": "\"medium\"" } },
+        { "label": "Large", "set": { "map_size": "\"large\"" } },
+        { "label": "Off", "set": { "map_size": "\"off\"" } }
+      ],
+      "defaults": { "map_size": "\"medium\"" }
     },
     {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",

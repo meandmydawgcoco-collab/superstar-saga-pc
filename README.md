@@ -24,8 +24,12 @@
   screen is only a wooden board (or black) with a few buttons on it. So the top screen fills the
   window alone, and those buttons (**Jump**, **SAVE**, **MENU**, the **R ▶▶** scene skip, **GUIDE**)
   are cut out and drawn over it, in the same corner as on the 3DS. Click them like the touch screen.
-  When the bottom screen shows more (the menu, the map, Bowser's Minions) both screens come back by
-  themselves. **F2** switches to the classic two-screen layouts.
+  Later in the game the touch screen holds the **map** and the **board of Bros. moves** (Spin, High,
+  Jump, Mini, Dunk, Hammer, Tickle, Dash, Thunder, Fire): these show over the top screen too, at the
+  bottom left, with **SAVE**, **MENU** and **MOVES** / **Mini Map** along the bottom. Click a move to
+  pick it. **F3** changes the map's size (Small, Medium, Large or Off); it's also in Zakuro's menu
+  and RecompLauncher's settings. When the bottom screen shows more (the menu, shops, Bowser's
+  Minions) both screens come back by themselves. **F2** switches to the classic two-screen layouts.
 - **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
 - **Extras:** **F2** cycles the screen layouts, **Tab** fast-forwards, save states on **F5 / F8**,
   and your save is backed up before every start (the last 10 are kept). What's done and what's still
@@ -82,6 +86,7 @@ On the keyboard:
 | Esc | Zakuro's menu (settings, controls, save states) |
 | F5 / F8 | Save state / load state |
 | F2 or F9 / F10 | Change how the two screens are arranged |
+| F3 | Map size over the top screen: Small, Medium, Large, Off |
 | F11 | Full screen on and off |
 | Tab (held) | Fast forward |
 

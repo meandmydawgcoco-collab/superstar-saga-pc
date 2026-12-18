@@ -76,6 +76,14 @@ stock Zakuro. The patch adds:
   the same gap from the nearest side and the same height as on the bottom screen. A change needs two
   looks in a row, so a one-frame flash doesn't flip the layout. A click on a drawn button sends a
   touch to the same spot of the real one. It never reads or writes the game's memory.
+  Exploring, the touch screen has a strip along its foot: SAVE and MENU, gold, at fixed spots (x 8-87
+  and 97-222, y 216-235), checked across their middle (lit or greyed out). With it, those two and the
+  spot of MOVES / Mini Map (x 258-319, y 200-239) are cut out and drawn along the top screen's foot
+  from the left, ending at x 288, clear of the hearts. Above the strip (y < 208) the usual rules run;
+  when that's busy (the map, or the board of Bros. moves) all of it is cut out as one panel and drawn
+  scaled (0.38, 0.5 or 0.66: the `map_size` setting, F3) just above SAVE, clicks scaled back. A panel
+  that's at least 4/5 opaque is the map, so Off hides it; the board of moves (see-through) stays,
+  small, since it's how moves are picked.
 - `crates/zakuro/src/sonic.rs` comes along from the Sonic Generations port this patch grew from; it
   is on only for that game's title ids and does nothing here.
 - `portable.txt` next to the exe makes the `portable` folder, for the remaster plan's convention.
