@@ -71,7 +71,8 @@ stock Zakuro. The patch adds:
   button. If more than 18% of the cells are buttons, or a piece is bigger than a button could be,
   or there are more than 6 pieces, the bottom screen is "busy" (a menu, the map) and both screens
   show. Otherwise the top screen shows alone, and each piece is cut out (the backdrop reached from
-  its edges made see-through) and drawn over the top screen with egui, at the console's pixel size,
+  its edges made see-through, kept 2 pixels off the button while searching so it cannot slip thru a
+  gap in a greyed-out button's outline) and drawn over the top screen with egui, at the console's pixel size,
   the same gap from the nearest side and the same height as on the bottom screen. A change needs two
   looks in a row, so a one-frame flash doesn't flip the layout. A click on a drawn button sends a
   touch to the same spot of the real one. It never reads or writes the game's memory.
