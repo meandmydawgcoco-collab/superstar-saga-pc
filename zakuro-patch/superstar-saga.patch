@@ -34,20 +34,22 @@ index e4aba14..8c751d8 100644
 +recomp3ds = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
 +recomp-abi = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
 diff --git a/crates/zakuro-core/examples/boot.rs b/crates/zakuro-core/examples/boot.rs
-index 2dba0a4..13648e8 100644
+index 2dba0a4..83c8595 100644
 --- a/crates/zakuro-core/examples/boot.rs
 +++ b/crates/zakuro-core/examples/boot.rs
-@@ -9,6 +9,9 @@ fn main() {
+@@ -9,6 +9,11 @@ fn main() {
      // Cranelift's JIT logs each shader it compiles in full at info
      env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,cranelift_jit=warn")).init();
  
 +    if let Some(aspect) = std::env::var("ZAKURO_WIDESCREEN").ok().and_then(|value| value.parse().ok()) {
 +        zakuro_gpu::widescreen::set_aspect(aspect);
 +    }
++    // ZAKURO_FLAT_WORLD=1 also draws a flat world wider (Superstar Saga's field), like the frontend does for it
++    zakuro_gpu::widescreen::set_flat_world(std::env::var("ZAKURO_FLAT_WORLD").is_ok_and(|v| v == "1"));
      let mut args = std::env::args().skip(1);
      let Some(path) = args.next() else {
          eprintln!("usage: boot <rom> [frames]");
-@@ -32,6 +35,7 @@ fn main() {
+@@ -32,6 +37,7 @@ fn main() {
          recompiled: std::env::var("ZAKURO_RECOMPILED").ok().map(Into::into),
          // ZAKURO_FIND_RECOMPILED=1 runs the lib 3dsrecomp installed for it, like the frontend does
          find_recompiled: std::env::var_os("ZAKURO_FIND_RECOMPILED").is_some(),
@@ -188,7 +190,7 @@ index b60cb43..2e95e52 100644
          ] {
              let (top, bottom) = layout(1000, 1000, arrangement, ScreenOrientation::North, TOP_WIDTH, true);
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..24aa08c 100644
+index 2b4a1e9..3b5a169 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,6 +20,7 @@ pub mod shader;
@@ -199,7 +201,7 @@ index 2b4a1e9..24aa08c 100644
  
  use format::ColorFormat;
  pub use interpolation::Matches;
-@@ -1087,6 +1088,55 @@ impl Gpu {
+@@ -1087,6 +1088,137 @@ impl Gpu {
      /// kept out of write_internal, where every write paid for the stack a draw needs
      #[inline(never)]
      fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
@@ -208,22 +210,46 @@ index 2b4a1e9..24aa08c 100644
 +        let top = widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS])
 +            && widescreen::top_viewport(self.internal[REG_VIEWPORT_WIDTH], self.internal[REG_VIEWPORT_HEIGHT]);
 +        if !top || !widescreen::on() {
++            if widescreen::logging() > 0 {
++                self.log_draw(memory, indexed, top, "-");
++            }
 +            return self.draw_shaded(memory, renderer, indexed);
 +        }
 +        // the matrices it's handed can hold the 3D's projection while it draws 2D, so its own vertices say which:
 +        // two points thru its shader, 3D sees them at different depths
 +        self.vertex_shader.prepare();
 +        let flat = raster::draws_flat(&self.internal, &self.vertex_shader);
-+        widescreen::counted(!flat);
-+        if flat && raster::covers_viewport(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, &mut self.resources, indexed) {
++        // a flat world (Superstar Saga's field) is drawn wider thru its orthographic projection like 3D is, the
++        // other flat draws (its HUD) squeezed
++        let (unwidened, wider) = match flat {
++            false => (self.widen_projection(), true),
++            // ... but for a quad the size of the screen in it, a fade, which is drawn over the whole wide screen
++            true if widescreen::flat_world()
++                && !raster::screen_quad(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, &mut self.resources, indexed) =>
++            {
++                let unwidened = self.widen_flat_projection();
++                let wider = unwidened.is_some();
++                (unwidened, wider)
++            }
++            true => (None, false),
++        };
++        widescreen::counted(wider);
++        // a flat draw over the whole screen: w/ 3D a picture hiding it (a pause screen). over a flat world it's a
++        // fade or a tint, that one's drawn over the whole wide screen, the world showing thru it
++        let covers = flat && !wider && raster::covers_viewport(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, &mut self.resources, indexed);
++        if covers && !widescreen::flat_world() {
 +            widescreen::covered();
 +        }
-+        let unwidened = if flat { None } else { self.widen_projection() };
 +        let viewport = [REG_VIEWPORT_XY, REG_VIEWPORT_HEIGHT, REG_VIEWPORT_HEIGHT_RECIPROCAL];
 +        let unsqueezed = viewport.map(|register| self.internal[register]);
-+        let squeezed = flat.then(|| widescreen::squeeze_viewport(unsqueezed[0], unsqueezed[1], unsqueezed[2])).flatten();
++        let squeeze = flat && !wider && !(covers && widescreen::flat_world());
++        let squeezed = squeeze.then(|| widescreen::squeeze_viewport(unsqueezed[0], unsqueezed[1], unsqueezed[2])).flatten();
 +        if let Some((xy, half, reciprocal)) = squeezed {
 +            (self.internal[REG_VIEWPORT_XY], self.internal[REG_VIEWPORT_HEIGHT], self.internal[REG_VIEWPORT_HEIGHT_RECIPROCAL]) = (xy, half, reciprocal);
++        }
++        if widescreen::logging() > 0 {
++            let how = if unwidened.is_some() { "wider" } else if squeezed.is_some() { "squeezed" } else { "as-is" };
++            self.log_draw(memory, indexed, top, how);
 +        }
 +        self.draw_shaded(memory, renderer, indexed);
 +        if let Some(uniforms) = unwidened {
@@ -234,6 +260,64 @@ index 2b4a1e9..24aa08c 100644
 +                self.internal[register] = value;
 +            }
 +        }
++    }
++
++    /// ZAKURO_WS_LOG=1 writes down every draw to the top screen (2: every draw), where its vertices land and the
++    /// uniforms its shader has, to see what a game draws its scenes with
++    fn log_draw<M: GpuMemory>(&mut self, memory: &mut M, indexed: bool, top: bool, how: &str) {
++        if !top && widescreen::logging() < 2 {
++            return;
++        }
++        self.vertex_shader.prepare();
++        let flat = raster::draws_flat(&self.internal, &self.vertex_shader);
++        let bounds = raster::clip_bounds(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, &mut self.resources, indexed);
++        let decode = shader::isa::decode_float24;
++        let dims = self.internal[REG_FRAMEBUFFER_DIMENSIONS];
++        let mut line = format!(
++            "wslog f{} {how} wide={} top={} buf={:08X} {}x{} vp={:.0}x{:.0}@{:08X} n={} flat={} entry={:03X}",
++            widescreen::frame(),
++            widescreen::shown_wide() as u8,
++            top as u8,
++            self.internal[REG_COLOR_BUFFER_ADDRESS],
++            dims & 0x7FF,
++            ((dims >> 12) & 0x3FF) + 1,
++            decode(self.internal[REG_VIEWPORT_WIDTH]),
++            decode(self.internal[REG_VIEWPORT_HEIGHT]),
++            self.internal[REG_VIEWPORT_XY],
++            self.internal[REG_VERTEX_COUNT],
++            flat as u8,
++            self.vertex_shader.entry_point,
++        );
++        if let Some((low, high, w)) = bounds {
++            line += &format!(" x[{:.3},{:.3}] y[{:.3},{:.3}] w[{:.3},{:.3}]", low[0], high[0], low[1], high[1], w[0], w[1]);
++        }
++        for (i, row) in self.vertex_shader.float_uniforms.iter().enumerate().take(widescreen::LOG_UNIFORMS) {
++            if row.iter().any(|v| *v != 0.0) {
++                line += &format!(" c{i}=[{:e},{:e},{:e},{:e}]", row[0], row[1], row[2], row[3]);
++            }
++        }
++        eprintln!("{line}");
++    }
++
++    /// widens the orthographic projection a flat draw's drawn thru, when its points come out drawn in toward the
++    /// middle by it, giving back the game's own uniforms to put back after
++    fn widen_flat_projection(&mut self) -> Option<Box<[shader::Vec4; shader::FLOAT_UNIFORMS]>> {
++        let mut wider = self.vertex_shader.float_uniforms.clone();
++        if widescreen::widen_flat(&mut wider) == 0 {
++            return None;
++        }
++        let before = raster::probe_positions(&self.internal, &self.vertex_shader);
++        let own = std::mem::replace(&mut self.vertex_shader.float_uniforms, wider);
++        let after = raster::probe_positions(&self.internal, &self.vertex_shader);
++        if !widescreen::drawn_wider(&before, &after) {
++            self.vertex_shader.float_uniforms = own;
++            return None;
++        }
++        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            log::info!("widescreen: drawing the top screen's flat world wider");
++        }
++        Some(own)
 +    }
 +
 +    /// widens the vertex shader's perspective projections when widescreen's on, giving back the game's own to put
@@ -256,10 +340,51 @@ index 2b4a1e9..24aa08c 100644
              self.prepare_shaders();
              let handed = raster::hand_out(
 diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
-index 97e2f48..f384564 100644
+index 97e2f48..13ae52d 100644
 --- a/crates/zakuro-gpu/src/raster.rs
 +++ b/crates/zakuro-gpu/src/raster.rs
-@@ -2967,6 +2967,53 @@ fn primitives<'a>(
+@@ -2912,6 +2912,40 @@ fn raw_inputs<M: GpuMemory>(
+     true
+ }
+ 
++/// a draw's vertices thru its shader: the low and high corner of where they land on the screen (x and y over w,
++/// -1 to 1) and the lowest and highest w, for the widescreen log. none for a geometry shader's or a big draw
++pub(crate) fn clip_bounds<M: GpuMemory>(
++    registers: &[u32],
++    vertex_shader: &ShaderUnit,
++    fixed_attributes: &[Vec4; 16],
++    memory: &mut M,
++    resources: &mut Resources,
++    indexed: bool,
++) -> Option<([f32; 2], [f32; 2], [f32; 2])> {
++    let count = registers[REG_VERTEX_COUNT];
++    if !(1..=4096).contains(&count) || registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
++        return None;
++    }
++    let scratch = resources.scratch.get_or_insert_with(Box::default);
++    read_indices(registers, memory, scratch, indexed);
++    scratch.plans.update(registers, fixed_attributes);
++    fetch(registers, memory, scratch, indexed);
++    let map = read_output_map(registers);
++    let (mut low, mut high, mut ws) = ([f32::MAX; 2], [f32::MIN; 2], [f32::MAX, f32::MIN]);
++    for outputs in shade(registers, vertex_shader, &scratch.inputs) {
++        let at = |(register, component): (usize, usize)| outputs[register][component];
++        let w = at(map.position[3]);
++        ws = [ws[0].min(w), ws[1].max(w)];
++        if w.abs() > 1e-6 {
++            for axis in 0..2 {
++                let place = at(map.position[axis]) / w;
++                (low[axis], high[axis]) = (low[axis].min(place), high[axis].max(place));
++            }
++        }
++    }
++    Some((low, high, ws))
++}
++
+ /// the vertices of each triangle out of count of them, like assemble puts them, each the vertex it names, into indices
+ fn assemble_into(topology: u32, count: usize, vertex: impl Fn(usize) -> u32, indices: &mut Vec<u32>) {
+     indices.clear();
+@@ -2967,6 +3001,80 @@ fn primitives<'a>(
      hardware::Primitives::Triangles(assembled)
  }
  
@@ -274,6 +399,33 @@ index 97e2f48..f384564 100644
 +    let shaded = shade(registers, unit, &points);
 +    let depths: Vec<f32> = shaded.iter().map(|outputs| outputs[register][component]).collect();
 +    depths.iter().all(|&w| w.is_finite() && (w - depths[0]).abs() <= 1e-4 * depths[0].abs().max(1.0))
++}
++
++/// whether a draw is a quad just the size of the screen, its corners at its edges (a fade, a tint), not a picture
++/// that reaches past them
++pub(crate) fn screen_quad<M: GpuMemory>(
++    registers: &[u32],
++    vertex_shader: &ShaderUnit,
++    fixed_attributes: &[Vec4; 16],
++    memory: &mut M,
++    resources: &mut Resources,
++    indexed: bool,
++) -> bool {
++    if registers[REG_VERTEX_COUNT] > 6 {
++        return false;
++    }
++    let edge = |v: f32| (v.abs() - 1.0).abs() <= 0.02;
++    clip_bounds(registers, vertex_shader, fixed_attributes, memory, resources, indexed)
++        .is_some_and(|(low, high, _)| (0..2).all(|axis| edge(low[axis]) && edge(high[axis]) && low[axis] < 0.0 && high[axis] > 0.0))
++}
++
++/// where a few points land thru a draw's vertex shader, its position output (x, y, z, w) for each, to see what a
++/// change to its uniforms does to them
++pub(crate) fn probe_positions(registers: &[u32], unit: &ShaderUnit) -> Vec<Vec4> {
++    let map = read_output_map(registers).position;
++    let points = [[0.0, 0.0, 0.0, 1.0], [0.37, -0.61, 0.83, 1.0], [-1.9, 2.3, -4.1, 1.0], [97.0, -61.0, 33.0, 1.0]]
++        .map(|point| [point; shader::INPUT_REGISTERS]);
++    shade(registers, unit, &points).iter().map(|outputs| map.map(|(register, component)| outputs[register][component])).collect()
 +}
 +
 +/// whether a small flat draw covers the whole of its viewport, a picture over the 3D drawn b4 it (a pause screen's):
@@ -315,10 +467,10 @@ index 97e2f48..f384564 100644
      match topology {
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
-index 0000000..389f1aa
+index 0000000..947bdcd
 --- /dev/null
 +++ b/crates/zakuro-gpu/src/widescreen.rs
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,398 @@
 +//! widescreen for games that never had it: the top screen's 3D drawn wider, so a 16:9 top screen shows more of the
 +//! scene instead of stretching it
 +//!
@@ -329,6 +481,11 @@ index 0000000..389f1aa
 +//! the HUD's and menus', have the plain last row: those are squeezed toward the middle by as much instead, through
 +//! the viewport, so shown wider they keep their own shape. a frame w/o any 3D (a menu, a pause screen) isn't squeezed
 +//! and the presenter shows it at the console's shape w/ bars at its sides, so nothing's ever stretched
++//!
++//! a game whose world is flat (Superstar Saga) draws it thru an orthographic projection, its last row the plain one:
++//! for it (set_flat_world) that projection's across row is drawn wider the same way, when points thru the draw's
++//! shader show it's the one the draw uses, so more of the world shows at the sides. its HUD, drawn thru other
++//! uniforms, is still squeezed, and a quad just the size of the screen (a fade) covers the whole wide screen
 +
 +use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 +
@@ -369,9 +526,27 @@ index 0000000..389f1aa
 +const TO_FLAT: u32 = 8;
 +const TO_WIDE: u32 = 2;
 +
++/// frames ended, for the log
++static FRAME: AtomicU32 = AtomicU32::new(0);
++
++/// how many of the uniforms the log writes down
++pub const LOG_UNIFORMS: usize = 96;
++
++/// ZAKURO_WS_LOG: 0 nothing, 1 the top screen's draws, 2 every draw
++pub fn logging() -> u32 {
++    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *LEVEL.get_or_init(|| std::env::var("ZAKURO_WS_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
++}
++
++/// frames ended so far
++pub fn frame() -> u32 {
++    FRAME.load(Ordering::Relaxed)
++}
++
 +/// ends a frame: whether it drew 3D wider decides how the next ones show. a frame that didn't draw the top screen
 +/// (a game at 30 frames a second draws every other one) changes nothing
 +pub fn end_frame() {
++    FRAME.fetch_add(1, Ordering::Relaxed);
 +    let draws = TOP_DRAWS.swap(0, Ordering::Relaxed);
 +    let widened = WIDENED_DRAWS.swap(0, Ordering::Relaxed) > 0;
 +    if aspect().is_none() {
@@ -457,11 +632,73 @@ index 0000000..389f1aa
 +    (aspect > 0.0).then_some(aspect)
 +}
 +
-+/// is this draw going to the top screen, a 240 by 400 buffer, the console's screens being on their sides
++/// is this draw going to the top screen, a 240 by 400 buffer, the console's screens being on their sides. a game
++/// may draw both screens into one bigger buffer and copy them out after (Superstar Saga's is 256 by 416), when it's
++/// a flat world game the viewport alone tells the top screen's draws
 +pub fn draws_top_screen(dimensions: u32) -> bool {
 +    let width = dimensions & 0x7FF;
 +    let height = ((dimensions >> 12) & 0x3FF) + 1;
-+    width == 240 && height == 400
++    top_buffer(width, height, flat_world())
++}
++
++fn top_buffer(width: u32, height: u32, flat_world: bool) -> bool {
++    (width == 240 && height == 400) || (flat_world && (240..=256).contains(&width) && (400..=512).contains(&height))
++}
++
++/// a game whose world is drawn flat, thru an orthographic projection (Superstar Saga's field): that projection's
++/// drawn wider like a perspective one, so more of the world shows at the sides, and only the rest of its flat
++/// draws, the HUD's and the menus', are squeezed to keep their shape
++static FLAT_WORLD: AtomicBool = AtomicBool::new(false);
++
++pub fn set_flat_world(on: bool) {
++    FLAT_WORLD.store(on, Ordering::Relaxed);
++}
++
++pub fn flat_world() -> bool {
++    FLAT_WORLD.load(Ordering::Relaxed)
++}
++
++/// widens every top screen orthographic projection in the uniforms: four rows, the last a plain (0, 0, 0, 1), its
++/// across row 240/400 the length of its up and down one. gives back how many it changed, none while it's off
++pub fn widen_flat(uniforms: &mut [Vec4; FLOAT_UNIFORMS]) -> usize {
++    let Some(aspect) = aspect() else { return 0 };
++    let squeeze = CONSOLE_ASPECT / aspect;
++    let expected = 1.0 / CONSOLE_ASPECT;
++    let mut widened = 0;
++    let mut i = 0;
++    while i + 4 <= FLOAT_UNIFORMS {
++        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
++        let (a, b, depth) = (length(rows[0]), length(rows[1]), length(rows[2]));
++        if rows[3] == [0.0, 0.0, 0.0, 1.0] && depth > 1e-7 && a > 1e-7 && b > 1e-7 && rows[0][3].is_finite() && rows[1][3].is_finite() {
++            let (across, ratio) = if a < b { (i, a / b) } else { (i + 1, b / a) };
++            if (ratio - expected).abs() < TOLERANCE {
++                uniforms[across] = uniforms[across].map(|v| v * squeeze);
++                widened += 1;
++                i += 4;
++                continue;
++            }
++        }
++        i += 1;
++    }
++    widened
++}
++
++/// whether points thru a draw's shader came out w/ one of x and y drawn in toward the middle by as much as
++/// widescreen squeezes, the rest where they were: the draw's own projection was the one widened, not one it
++/// doesn't use, or uses for something else
++pub fn drawn_wider(before: &[Vec4], after: &[Vec4]) -> bool {
++    let Some(aspect) = aspect() else { return false };
++    let squeeze = CONSOLE_ASPECT / aspect;
++    let near = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3);
++    let mut moved = false;
++    for axis in 0..2 {
++        let other = 1 - axis;
++        let fits = before.iter().zip(after).all(|(old, new)| {
++            near(new[axis], old[axis] * squeeze) && near(new[other], old[other]) && near(new[2], old[2]) && near(new[3], old[3])
++        });
++        moved |= fits && before.iter().zip(after).any(|(old, new)| !near(old[axis], new[axis]));
++    }
++    moved
 +}
 +
 +fn length([x, y, z, _]: Vec4) -> f32 {
@@ -583,12 +820,68 @@ index 0000000..389f1aa
 +        assert!(!top_viewport(encode_float24(120.0), encode_float24(160.0)));
 +    }
 +
++    /// Superstar Saga's field projection, on its side: 86 world units up and down from the middle, 143 across
++    fn field_ortho() -> [Vec4; 4] {
++        [[0.0, 1.0 / 86.0, 0.0, 0.0], [-1.0 / 143.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.6863407e-4, 1.1804385e-2], [0.0, 0.0, 0.0, 1.0]]
++    }
++
++    #[test]
++    fn a_flat_worlds_projection_is_drawn_wider() {
++        set_aspect(16.0 / 9.0);
++        let squeeze = (400.0 / 240.0) / (16.0 / 9.0);
++        let mut uniforms = with_matrix(86, field_ortho());
++        assert_eq!(widen_flat(&mut uniforms), 1);
++        assert!((uniforms[87][0] - (-1.0 / 143.0 * squeeze)).abs() < 1e-7, "{:?}", uniforms[87]);
++        assert_eq!(uniforms[86], field_ortho()[0], "the up and down row stays");
++        // a perspective isn't one, nor the HUD's three rows w/ something else after them
++        let mut uniforms = with_matrix(4, perspective());
++        assert_eq!(widen_flat(&mut uniforms), 0);
++        let hud = [[0.0, 0.0, 1.0 / 120.0, 0.0], [0.0, 0.0, 0.0, -1.0 / 200.0], [0.0118, 0.0002, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
++        let mut uniforms = with_matrix(0, hud);
++        assert_eq!(widen_flat(&mut uniforms), 0);
++    }
++
++    #[test]
++    fn only_a_draw_drawn_in_by_the_squeeze_counts_as_wider() {
++        set_aspect(16.0 / 9.0);
++        let squeeze = (400.0 / 240.0) / (16.0 / 9.0);
++        let before = vec![[0.1, 0.5, 0.2, 1.0], [-0.3, -0.8, 0.2, 1.0]];
++        let wider: Vec<Vec4> = before.iter().map(|p| [p[0], p[1] * squeeze, p[2], p[3]]).collect();
++        assert!(drawn_wider(&before, &wider));
++        // the uniforms widened weren't the ones it draws with
++        assert!(!drawn_wider(&before, &before));
++        // moved some other way
++        let other: Vec<Vec4> = before.iter().map(|p| [p[0] + 0.1, p[1] * squeeze, p[2], p[3]]).collect();
++        assert!(!drawn_wider(&before, &other));
++    }
++
++    #[test]
++    fn a_flat_worlds_bigger_buffer_holds_the_top_screen() {
++        assert!(top_buffer(256, 416, true));
++        assert!(!top_buffer(256, 416, false), "only for the game that draws so");
++        assert!(top_buffer(240, 400, false));
++        assert!(!top_buffer(256, 320, true));
++    }
++
 +    #[test]
 +    fn only_the_top_screens_buffer_counts() {
 +        assert!(draws_top_screen(240 | (399 << 12) | 1 << 24));
 +        assert!(!draws_top_screen(240 | (319 << 12) | 1 << 24));
 +    }
 +}
+diff --git a/crates/zakuro/Cargo.toml b/crates/zakuro/Cargo.toml
+index d03c9ab..e35d6c4 100644
+--- a/crates/zakuro/Cargo.toml
++++ b/crates/zakuro/Cargo.toml
+@@ -44,6 +44,8 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l
+ 
+ [target.'cfg(windows)'.dependencies]
+ nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
++# Sony's DualSense and DualShock 4 read from their own reports, which Windows' controller layer often doesn't know
++hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong
 diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
 index c1278b1..0841051 100644
 --- a/crates/zakuro/src/cli.rs
@@ -612,8 +905,117 @@ index c1278b1..0841051 100644
  The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
  the working directory or where saves live, for titles that render text with it.
  ";
+diff --git a/crates/zakuro/src/gamepad.rs b/crates/zakuro/src/gamepad.rs
+index 8547446..3a23db8 100644
+--- a/crates/zakuro/src/gamepad.rs
++++ b/crates/zakuro/src/gamepad.rs
+@@ -4,7 +4,7 @@
+ use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
+ use zakuro_core::services::hid::{InputState, PadState};
+ 
+-use crate::pro_controller::{is_pro_controller, Controllers, Report};
++use crate::pro_controller::{is_pro_controller, is_sony_pad, Controllers, Report, NINTENDO, SONY};
+ use crate::settings::PadButtons;
+ 
+ /// how far a stick has to lean b4 it counts, some rest a bit off center
+@@ -18,11 +18,15 @@ pub struct Gamepads {
+     pro: Controllers,
+     /// the buttons they held at the last poll, to tell which got pressed since
+     pro_held: Vec<Button>,
++    /// rumbles playing, kept till they're done (dropping one stops it)
++    rumbles: Vec<(gilrs::ff::Effect, std::time::Instant)>,
+ }
+ 
+-/// is gilrs's reading of a controller left out, a Pro Controller's while one is read from its reports
++/// is gilrs's reading of a controller left out, a Pro Controller's or a Sony one's while one is read from its reports
+ fn left_out(pad: &Gamepad, reports: &[Report]) -> bool {
+-    !reports.is_empty() && is_pro_controller(pad.vendor_id(), pad.product_id(), pad.name())
++    let reading = |vendor: u16| reports.iter().any(|report| report.vendor == vendor);
++    (reading(NINTENDO) && is_pro_controller(pad.vendor_id(), pad.product_id(), pad.name()))
++        || (reading(SONY) && is_sony_pad(pad.vendor_id(), pad.product_id()))
+ }
+ 
+ impl Gamepads {
+@@ -30,7 +34,35 @@ impl Gamepads {
+         let gilrs = Gilrs::new()
+             .inspect_err(|error| log::warn!("controllers are not available, {error}"))
+             .ok();
+-        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new() }
++        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new(), rumbles: Vec::new() }
++    }
++
++    /// shakes every controller that can: the big (strong) and small (weak) motors, 0 to 65535, for ms milliseconds
++    pub fn rumble(&mut self, strong: u16, weak: u16, ms: u32) {
++        use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
++        let now = std::time::Instant::now();
++        self.rumbles.retain(|(_, until)| *until > now);
++        let Some(gilrs) = &mut self.gilrs else { return };
++        let pads: Vec<_> = gilrs.gamepads().filter(|(_, pad)| pad.is_ff_supported()).map(|(id, _)| id).collect();
++        if pads.is_empty() {
++            log::info!("rumble: no controller here can rumble");
++            return;
++        }
++        let play = Replay { play_for: Ticks::from_ms(ms), ..Default::default() };
++        let effect = EffectBuilder::new()
++            .add_effect(BaseEffect { kind: BaseEffectType::Strong { magnitude: strong }, scheduling: play, ..Default::default() })
++            .add_effect(BaseEffect { kind: BaseEffectType::Weak { magnitude: weak }, scheduling: play, ..Default::default() })
++            .gamepads(&pads)
++            // an effect plays again and again till it's dropped, unless told how long to
++            .repeat(Repeat::For(Ticks::from_ms(ms)))
++            .finish(gilrs);
++        match effect.and_then(|effect| effect.play().map(|()| effect)) {
++            Ok(effect) => {
++                log::info!("rumble: {strong} {weak} for {ms}ms on {} controller(s)", pads.len());
++                self.rumbles.push((effect, now + std::time::Duration::from_millis(u64::from(ms) + 100)));
++            }
++            Err(error) => log::info!("rumble didn't work: {error}"),
++        }
+     }
+ 
+     pub fn set_buttons(&mut self, buttons: PadButtons) {
+@@ -39,6 +71,9 @@ impl Gamepads {
+ 
+     /// takes in what the controllers did since the last call and returns the buttons pressed meanwhile
+     pub fn poll(&mut self) -> Vec<Button> {
++        // rumbles that are done are dropped, which stops them
++        let now = std::time::Instant::now();
++        self.rumbles.retain(|(_, until)| *until > now);
+         let mut pressed = Vec::new();
+         let reports = self.pro.reports();
+         if let Some(gilrs) = &mut self.gilrs {
+@@ -85,7 +120,7 @@ impl Gamepads {
+                 continue;
+             }
+             for (button, bound) in self.buttons.map() {
+-                if pad.is_pressed(bound) {
++                if pad.is_pressed(bound) || trigger_pulled(&pad, bound) {
+                     state.buttons.set(button, true);
+                 }
+             }
+@@ -165,3 +200,21 @@ mod tests {
+         assert_eq!((applied.circle_x, applied.circle_y, applied.touch), (1.0, 0.0, Some((1, 2))));
+     }
+ }
++
++/// a trigger pulled past halfway: some controllers (the ROG Ally's own, w/o a known layout) give their triggers only
++/// as an analog value, or as the Z axes, and never as a press
++fn trigger_pulled(pad: &gilrs::Gamepad, bound: Button) -> bool {
++    let axis = match bound {
++        Button::LeftTrigger2 => Axis::LeftZ,
++        Button::RightTrigger2 => Axis::RightZ,
++        _ => return false,
++    };
++    let (value, z) = (pad.button_data(bound).map_or(0.0, |data| data.value()), pad.value(axis));
++    let pulled = value > 0.5 || z > 0.5;
++    // said once, for working out a controller that doesn't do what's expected
++    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if (pulled || pad.is_pressed(bound)) && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        log::info!("{}: {bound:?} pulled, pressed {}, value {value:.2}, axis {z:.2}", pad.name(), pad.is_pressed(bound));
++    }
++    pulled
++}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..1899bb1 100644
+index 301e984..913e3ed 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,16 @@ mod pro_controller;
@@ -792,7 +1194,15 @@ index 301e984..1899bb1 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -847,6 +949,18 @@ impl App {
+@@ -781,6 +883,7 @@ impl App {
+             self.menus.message = Some(notes.join("\n\n"));
+         }
+         self.game = Some(game);
++        self.apply_flat_world();
+         // the new game's cameras see what the settings say, and it plays in the room the player's in
+         self.camera = None;
+         self.apply_camera();
+@@ -847,6 +950,18 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -811,7 +1221,7 @@ index 301e984..1899bb1 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,9 +972,16 @@ impl App {
+@@ -858,9 +973,16 @@ impl App {
                      self.paused = !self.paused;
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
@@ -829,7 +1239,7 @@ index 301e984..1899bb1 100644
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
                  _ => {}
-@@ -904,10 +1025,29 @@ impl App {
+@@ -904,10 +1026,29 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -862,7 +1272,7 @@ index 301e984..1899bb1 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1176,19 @@ impl App {
+@@ -1036,8 +1177,26 @@ impl App {
          }
      }
  
@@ -874,15 +1284,22 @@ index 301e984..1899bb1 100644
 +        }
 +    }
 +
++    /// Superstar Saga draws its world flat, thru an orthographic projection: widescreen draws that wider too
++    fn apply_flat_world(&self) {
++        let mlss = self.game.as_ref().and_then(|game| game.system.title.as_ref()).is_some_and(|title| mlss::is_mlss(&title.ncch.product_code));
++        zakuro_gpu::widescreen::set_flat_world(mlss);
++    }
++
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
 +        // a wide top screen gets the game's 3D drawn wider to fill it, its 2D kept at its shape
 +        let aspect = if self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
 +        zakuro_gpu::widescreen::set_aspect(aspect);
++        self.apply_flat_world();
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1200,13 @@ impl App {
+@@ -1049,8 +1208,13 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -897,7 +1314,7 @@ index 301e984..1899bb1 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1222,12 @@ impl App {
+@@ -1066,7 +1230,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -911,7 +1328,7 @@ index 301e984..1899bb1 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1518,9 @@ impl App {
+@@ -1357,7 +1526,9 @@ impl App {
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -922,7 +1339,7 @@ index 301e984..1899bb1 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1613,39 @@ impl App {
+@@ -1450,12 +1621,39 @@ impl App {
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
@@ -962,7 +1379,7 @@ index 301e984..1899bb1 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1890,35 @@ impl App {
+@@ -1700,12 +1898,35 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -1619,6 +2036,288 @@ index 0000000..0c6b2a1
 +    }
 +    Some(dir)
 +}
+diff --git a/crates/zakuro/src/pro_controller.rs b/crates/zakuro/src/pro_controller.rs
+index 76f13aa..9dc4525 100644
+--- a/crates/zakuro/src/pro_controller.rs
++++ b/crates/zakuro/src/pro_controller.rs
+@@ -5,13 +5,21 @@
+ //! on macOS such a controller gets read here, straight from its reports, and gilrs's reading of it is left out while they come
+ //! nothing gets sent to it, the system keeps driving it
+ 
+-// the reports only get read on macOS, elsewhere only the tests parse them
+-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
++//! on Windows the same is done for Sony's DualSense and DualShock 4, which Windows' own controller layer (what gilrs
++//! reads there) often doesn't know: their reports are read here, and gilrs's reading of them left out while they come
++
++// the reports only get read on macOS and Windows, elsewhere only the tests parse them
++#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+ 
+ use gilrs::Button;
+ 
+ pub const NINTENDO: u16 = 0x057E;
+ pub const PRO_CONTROLLER: u16 = 0x2009;
++pub const SONY: u16 = 0x054C;
++/// the DualSense and the DualSense Edge
++const DUALSENSES: [u16; 2] = [0x0CE6, 0x0DF2];
++/// the DualShock 4s, the first and second kind, and Sony's wireless adapter for them
++const DUALSHOCKS: [u16; 3] = [0x05C4, 0x09CC, 0x0BA0];
+ /// what the controllers made like it go by
+ const NAME: &str = "Pro Controller";
+ 
+@@ -20,6 +28,11 @@ pub fn is_pro_controller(vendor: Option<u16>, product: Option<u16>, name: &str)
+     (vendor == Some(NINTENDO) && product == Some(PRO_CONTROLLER)) || name == NAME
+ }
+ 
++/// is a controller a DualSense or a DualShock 4
++pub fn is_sony_pad(vendor: Option<u16>, product: Option<u16>) -> bool {
++    vendor == Some(SONY) && product.is_some_and(|product| DUALSENSES.contains(&product) || DUALSHOCKS.contains(&product))
++}
++
+ /// the buttons in a full report, the byte after the report id each is in, its bit and the button it is,
+ /// by where it sits as gilrs names them
+ /// the Switch's A, B, X and Y are where the 3DS has them
+@@ -51,6 +64,8 @@ const FIRST_REACH: f32 = 1000.0;
+ /// what a full report says, the buttons held plus the left and right sticks, x and y from -1 to 1, up positive
+ #[derive(Debug, Clone, Default, PartialEq)]
+ pub struct Report {
++    /// whose controller, Nintendo's or Sony's
++    pub vendor: u16,
+     pub buttons: Vec<Button>,
+     pub left: [f32; 2],
+     pub right: [f32; 2],
+@@ -91,16 +106,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
+     };
+     let ((lx, ly), (rx, ry)) = (stick(6), stick(9));
+     Some(Report {
++        vendor: NINTENDO,
+         buttons,
+         left: [calibration.axis(0, lx), calibration.axis(1, ly)],
+         right: [calibration.axis(2, rx), calibration.axis(3, ry)],
+     })
+ }
+ 
++/// what a Sony controller's input report says (product its id), none for any other report.
++/// both kinds have the sticks first (8 bits each, 128 at rest, down growing), then the DualSense its triggers and a
++/// counter, then three bytes of buttons: the d pad as a direction 0 (up) to 7 going clockwise (8 none) w/ the face
++/// buttons over it, the shoulders and the small buttons, the PS button
++pub fn parse_sony(report: &[u8], product: u16) -> Option<Report> {
++    let dualsense = DUALSENSES.contains(&product);
++    // where the sticks start and the buttons are, by report: over USB 0x01, over Bluetooth 0x31 (DualSense) and 0x11
++    // (DualShock 4) w/ a byte or two more in front, and the DualSense's short Bluetooth report 0x01 laid out like a DualShock 4's
++    let (sticks, buttons) = match (report.first()?, dualsense, report.len()) {
++        (0x01, true, 64..) => (1, 8),
++        (0x31, true, 12..) => (2, 9),
++        (0x01, _, 10..) => (1, 5),
++        (0x11, false, 10..) => (3, 7),
++        _ => return None,
++    };
++    if report.len() < buttons + 3 {
++        return None;
++    }
++    let (faces, shoulders, home) = (report[buttons], report[buttons + 1], report[buttons + 2]);
++    let mut held = Vec::new();
++    // the d pad's direction, the diagonals holding both its sides
++    let directions: [&[Button]; 8] = [
++        &[Button::DPadUp],
++        &[Button::DPadUp, Button::DPadRight],
++        &[Button::DPadRight],
++        &[Button::DPadDown, Button::DPadRight],
++        &[Button::DPadDown],
++        &[Button::DPadDown, Button::DPadLeft],
++        &[Button::DPadLeft],
++        &[Button::DPadUp, Button::DPadLeft],
++    ];
++    if let Some(pad) = directions.get((faces & 0x0F) as usize) {
++        held.extend_from_slice(pad);
++    }
++    // square, cross, circle, triangle by where they sit
++    let bits = [
++        (faces, 0x10, Button::West),
++        (faces, 0x20, Button::South),
++        (faces, 0x40, Button::East),
++        (faces, 0x80, Button::North),
++        (shoulders, 0x01, Button::LeftTrigger),
++        (shoulders, 0x02, Button::RightTrigger),
++        (shoulders, 0x04, Button::LeftTrigger2),
++        (shoulders, 0x08, Button::RightTrigger2),
++        (shoulders, 0x10, Button::Select),
++        (shoulders, 0x20, Button::Start),
++        (shoulders, 0x40, Button::LeftThumb),
++        (shoulders, 0x80, Button::RightThumb),
++        (home, 0x01, Button::Mode),
++    ];
++    held.extend(bits.iter().filter(|&&(byte, bit, _)| byte & bit != 0).map(|&(.., button)| button));
++    let axis = |at: usize| ((report[at] as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
++    Some(Report {
++        vendor: SONY,
++        buttons: held,
++        left: [axis(sticks), -axis(sticks + 1)],
++        right: [axis(sticks + 2), -axis(sticks + 3)],
++    })
++}
++
+ /// the Pro Controllers read from their reports, the latest of each
+ #[derive(Default)]
+ pub struct Controllers {
+-    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", windows))]
+     latest: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (Report, std::time::Instant)>>>,
+ }
+ 
+@@ -111,9 +187,10 @@ impl Controllers {
+         controllers
+     }
+ 
+-    /// starts looking for them, on macOS only, where the system puts them in the mode gilrs can't read
++    /// starts looking for them, on macOS (Pro Controllers, which the system puts in the mode gilrs can't read) and
++    /// Windows (Sony's)
+     fn watch(&self) {
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", windows))]
+         {
+             let latest = self.latest.clone();
+             if let Err(error) = std::thread::Builder::new().name("pro controllers".into()).spawn(move || reader::watch(&latest)) {
+@@ -124,7 +201,7 @@ impl Controllers {
+ 
+     /// the latest report of each controller sending full reports now
+     pub fn reports(&self) -> Vec<Report> {
+-        #[cfg(target_os = "macos")]
++        #[cfg(any(target_os = "macos", windows))]
+         {
+             // a controller whose reports stopped (gone, or back to the simple mode gilrs reads) is gilrs's again
+             let fresh = std::time::Duration::from_millis(500);
+@@ -132,18 +209,27 @@ impl Controllers {
+                 return latest.values().filter(|(_, at)| at.elapsed() < fresh).map(|(report, _)| report.clone()).collect();
+             }
+         }
++        // gilrs doesn't know Android, the activity tells about the controllers there
++        #[cfg(target_os = "android")]
++        return vec![crate::android::pad()];
++        #[cfg(not(target_os = "android"))]
+         Vec::new()
+     }
+ }
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", windows))]
+ mod reader {
+     use std::collections::BTreeMap;
+     use std::sync::atomic::{AtomicBool, Ordering};
+     use std::sync::{Arc, Mutex};
+     use std::time::{Duration, Instant};
+ 
+-    use super::{is_pro_controller, parse, Calibration, Report};
++    use super::{is_pro_controller, is_sony_pad, parse, parse_sony, Calibration, Report};
++
++    /// the controllers read here: Pro Controllers on macOS, Sony's on Windows
++    fn wanted(vendor: u16, product: u16, name: &str) -> bool {
++        if cfg!(target_os = "macos") { is_pro_controller(Some(vendor), Some(product), name) } else { is_sony_pad(Some(vendor), Some(product)) }
++    }
+ 
+     type Latest = Arc<Mutex<BTreeMap<String, (Report, Instant)>>>;
+ 
+@@ -160,7 +246,7 @@ mod reader {
+         loop {
+             reading.retain(|_, alive| alive.load(Ordering::Relaxed));
+             for info in api.device_list() {
+-                if !is_pro_controller(Some(info.vendor_id()), Some(info.product_id()), info.product_string().unwrap_or("")) {
++                if !wanted(info.vendor_id(), info.product_id(), info.product_string().unwrap_or("")) {
+                     continue;
+                 }
+                 let path = info.path().to_string_lossy().into_owned();
+@@ -170,11 +256,11 @@ mod reader {
+                 match api.open_path(info.path()) {
+                     Ok(device) => {
+                         let alive = Arc::new(AtomicBool::new(true));
+-                        let (latest, keep, name) = (latest.clone(), alive.clone(), path.clone());
+-                        let started = std::thread::Builder::new().name("pro controller".into()).spawn(move || read(device, &name, &latest, &keep));
++                        let (latest, keep, name, product) = (latest.clone(), alive.clone(), path.clone(), info.product_id());
++                        let started = std::thread::Builder::new().name("pro controller".into()).spawn(move || read(device, product, &name, &latest, &keep));
+                         match started {
+                             Ok(_) => {
+-                                log::info!("reading a Pro Controller from its reports");
++                                log::info!("reading a controller from its reports, {} {:04x}:{:04x}", info.product_string().unwrap_or("?"), info.vendor_id(), product);
+                                 reading.insert(path, alive);
+                             }
+                             Err(error) => log::warn!("could not start reading a Pro Controller, {error}"),
+@@ -191,21 +277,23 @@ mod reader {
+     }
+ 
+     /// reads a controller till it goes away
+-    fn read(device: hidapi::HidDevice, path: &str, latest: &Latest, alive: &AtomicBool) {
++    fn read(device: hidapi::HidDevice, product: u16, path: &str, latest: &Latest, alive: &AtomicBool) {
++        let sony = is_sony_pad(Some(super::SONY), Some(product));
+         let mut calibration = Calibration::default();
+         let mut buffer = [0u8; 64];
+         loop {
+             match device.read_timeout(&mut buffer, 500) {
+                 Ok(0) => {}
+                 Ok(length) => {
+-                    if let Some(report) = parse(&buffer[..length], &mut calibration) {
++                    let report = if sony { parse_sony(&buffer[..length], product) } else { parse(&buffer[..length], &mut calibration) };
++                    if let Some(report) = report {
+                         if let Ok(mut latest) = latest.lock() {
+                             latest.insert(path.to_owned(), (report, Instant::now()));
+                         }
+                     }
+                 }
+                 Err(error) => {
+-                    log::info!("a Pro Controller went away, {error}");
++                    log::info!("a controller read from its reports went away, {error}");
+                     break;
+                 }
+             }
+@@ -239,7 +327,7 @@ mod tests {
+         let mut calibration = Calibration::default();
+         for timer in 0..=255 {
+             let parsed = parse(&report(timer, [0; 3], (2048, 2048), (2048, 2048)), &mut calibration).unwrap();
+-            assert_eq!(parsed, Report::default(), "timer {timer}");
++            assert_eq!(parsed, Report { vendor: NINTENDO, ..Report::default() }, "timer {timer}");
+         }
+     }
+ 
+@@ -270,6 +358,41 @@ mod tests {
+         assert_eq!(parse(&[0x30, 0], &mut calibration), None);
+     }
+ 
++    #[test]
++    fn sony_reports_read_over_usb_and_bluetooth() {
++        // a DualSense over USB: left stick pushed right and up, cross and L1, d pad down-left
++        let mut usb = vec![0u8; 64];
++        usb[..11].copy_from_slice(&[0x01, 255, 0, 128, 128, 0, 0, 7, 0x20 | 5, 0x01, 0x00]);
++        let report = parse_sony(&usb, 0x0CE6).unwrap();
++        assert_eq!(report.vendor, SONY);
++        assert_eq!(report.left, [1.0, 1.0]);
++        assert_eq!(report.right, [0.0, 0.0]);
++        for button in [Button::South, Button::LeftTrigger, Button::DPadDown, Button::DPadLeft] {
++            assert!(report.buttons.contains(&button), "{button:?} in {:?}", report.buttons);
++        }
++        assert_eq!(report.buttons.len(), 4);
++        // the same over Bluetooth's full report, a byte further on
++        let mut bluetooth = vec![0u8; 78];
++        bluetooth[0] = 0x31;
++        bluetooth[1..12].copy_from_slice(&usb[..11]);
++        assert_eq!(parse_sony(&bluetooth, 0x0CE6), Some(report));
++        // a DualShock 4 over USB: circle and options, the d pad let go, the PS button
++        let mut ds4 = vec![0u8; 64];
++        ds4[..8].copy_from_slice(&[0x01, 128, 128, 128, 0, 0x40 | 8, 0x20, 0x01]);
++        let report = parse_sony(&ds4, 0x09CC).unwrap();
++        assert_eq!(report.buttons, vec![Button::East, Button::Start, Button::Mode]);
++        assert_eq!(report.right, [0.0, 1.0]);
++        // and over Bluetooth, two bytes further on
++        let mut ds4_bluetooth = vec![0u8; 78];
++        ds4_bluetooth[0] = 0x11;
++        ds4_bluetooth[3..10].copy_from_slice(&ds4[1..8]);
++        assert_eq!(parse_sony(&ds4_bluetooth, 0x09CC).unwrap().buttons, vec![Button::East, Button::Start, Button::Mode]);
++        // other reports and other controllers are no input
++        assert_eq!(parse_sony(&[0x05, 0, 0], 0x0CE6), None);
++        assert!(!is_sony_pad(Some(SONY), Some(0x1234)));
++        assert!(is_sony_pad(Some(SONY), Some(0x0CE6)));
++    }
++
+     #[test]
+     fn pro_controllers_are_told_by_ids_or_name() {
+         assert!(is_pro_controller(Some(NINTENDO), Some(PRO_CONTROLLER), "Wireless Gamepad"));
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
 index 6d8b6b7..4b99572 100644
 --- a/crates/zakuro/src/recompile.rs

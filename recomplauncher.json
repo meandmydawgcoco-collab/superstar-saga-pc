@@ -79,7 +79,7 @@
     },
     {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",
-      "help": "Stretch the top screen to fill a wide monitor, or keep the 3DS's shape.",
+      "help": "16:9 or 21:9 shows more of the world at the sides (native widescreen: nothing is stretched, the HUD and text keep their shape). 3DS keeps the console's shape.",
       "choices": [
         { "label": "3DS", "set": { "top_shape": "\"console\"" } },
         { "label": "16:9", "set": { "top_shape": "\"wide16x9\"" } },
