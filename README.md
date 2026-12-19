@@ -1,5 +1,11 @@
 # superstar-saga-pc
 
+> [!WARNING]
+> **NEVER run random, untrusted PowerShell scripts from strangers.** Not from issues, comments, Discord or videos.
+> A command like `iex (irm ...)` downloads and runs a program from someone else's site, and can take over your PC.
+> This project never asks you to paste one: the only PowerShell it uses is in its own files and releases.
+> If a comment tells you to run one, don't, and report it.
+
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 **Mario & Luigi: Superstar Saga + Bowser's Minions** for the **Nintendo 3DS** running natively on
