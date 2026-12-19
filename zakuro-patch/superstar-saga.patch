@@ -1,3 +1,38 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b883996..fdfd35b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3101,7 +3101,7 @@ dependencies = [
+ [[package]]
+ name = "recomp-abi"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
+ dependencies = [
+  "libloading",
+ ]
+@@ -3109,7 +3109,7 @@ dependencies = [
+ [[package]]
+ name = "recomp3ds"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
+ dependencies = [
+  "libc",
+  "recomp-abi",
+diff --git a/Cargo.toml b/Cargo.toml
+index e4aba14..8c751d8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -54,3 +54,8 @@ lto = "thin"
+ codegen-units = 4
+ panic = "unwind"
+ debug = 1
++
++# 3dsrecomp starts the C compiler w/ no console window on Windows (no window per compiler run on a first build)
++[patch."https://github.com/fearkov/3dsrecomp"]
++recomp3ds = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
++recomp-abi = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
 diff --git a/crates/zakuro-core/examples/boot.rs b/crates/zakuro-core/examples/boot.rs
 index 2dba0a4..13648e8 100644
 --- a/crates/zakuro-core/examples/boot.rs
@@ -2318,4 +2353,53 @@ index 0000000..91ab44e
 +        assert!(cleared.pixels[(88 - BAR[1]) * 320 + 100].a() > 200);
 +        assert!(at(100, 88).a() > 200);
 +    }
++}
+diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
+index 5199c13..b295b65 100644
+--- a/crates/zakuro/src/zig.rs
++++ b/crates/zakuro/src/zig.rs
+@@ -70,7 +70,7 @@ enum Fetcher {
+ impl Fetcher {
+     fn find() -> Option<Fetcher> {
+         let runs = |program: &str| {
+-            Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
++            hidden(Command::new(program)).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+         };
+         [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
+     }
+@@ -85,6 +85,7 @@ impl Fetcher {
+     /// a command downloading url to path, or to its output w/o one, giving up after seconds
+     fn command(self, url: &str, path: Option<&Path>, seconds: u32) -> Command {
+         let mut command = Command::new(self.program());
++        hide_window(&mut command);
+         match self {
+             Fetcher::Curl => {
+                 command.args(["-fL", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", &seconds.to_string()]);
+@@ -227,7 +228,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
+     let _ = std::fs::remove_dir_all(&staging);
+     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+     let xz = archive.to_string_lossy().ends_with(".tar.xz.part");
+-    let status = Command::new("tar")
++    let status = hidden(Command::new("tar"))
+         .arg(if xz { "-xJf" } else { "-xf" })
+         .arg(archive)
+         .arg("-C")
+@@ -295,3 +296,18 @@ mod tests {
+         std::fs::remove_file(path).unwrap();
+     }
+ }
++
++/// keeps a console tool (curl, wget, tar) from opening a window of its own on Windows, as Zakuro has no console
++#[cfg(windows)]
++fn hide_window(command: &mut Command) {
++    use std::os::windows::process::CommandExt;
++    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
++}
++
++#[cfg(not(windows))]
++fn hide_window(_: &mut Command) {}
++
++fn hidden(mut command: Command) -> Command {
++    hide_window(&mut command);
++    command
 +}
