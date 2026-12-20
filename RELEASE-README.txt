@@ -22,7 +22,8 @@ Controls: a controller works like the 3DS's buttons.
   F11 ........ full screen on / off
 
 Portable mode (keep everything in this folder, nothing in AppData on C:):
-  Make a new folder named "portable" next to zakuro.exe, then start
+  Make a new folder named "portable" (or an empty file named "portable.txt")
+  next to zakuro.exe, then start
   "Play Superstar Saga.exe".
 
 Source and help:

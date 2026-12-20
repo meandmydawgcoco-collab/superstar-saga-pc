@@ -33,6 +33,10 @@ fn run() -> Result<(), String> {
     }
     // portable mode: a folder named portable next to the exes keeps everything, Zakuro's things too (it looks for the same folder)
     let portable = here.join("portable");
+    // the way many other recomps ask for it: a portable.txt next to the exe makes the folder (Zakuro then finds it too)
+    if here.join("portable.txt").is_file() && !portable.exists() {
+        let _ = std::fs::create_dir(&portable);
+    }
     let portable = portable.is_dir().then_some(portable);
     let appdata = match &portable {
         Some(portable) => {

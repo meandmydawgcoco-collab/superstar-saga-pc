@@ -71,7 +71,8 @@ Normally the game's data goes in your user folders on the C: drive: settings, sa
 recompiler's work files (about 1 GB) in `%LOCALAPPDATA%`.
 
 To keep it all in the folder you unzipped instead, make a new folder named **`portable`** next to
-`zakuro.exe` and `Play Superstar Saga.exe`, then start the game. If you played before, the
+`zakuro.exe` and `Play Superstar Saga.exe` (or an empty file named **`portable.txt`**, as in other
+recomps: the launcher then makes the folder), then start the game. If you played before, the
 launcher lists where your earlier data is, so you can move it in. The Zig compiler, when it's needed,
 goes into `portable` too.
 
