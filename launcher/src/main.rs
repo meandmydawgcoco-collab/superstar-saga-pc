@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 /// the version this was made and tested with, Europe's (Mario & Luigi: Superstar Saga + Bowser's Minions); the
 /// American and Japanese ones should work too
 const TESTED_TITLE: &str = "00040000001B9000";
+/// the game's product code (CTR-P-BRMP in Europe, BRME in America, BRMJ in Japan) without its region letter
+const PRODUCT: &str = "BRM";
 const MSYS_GCC: &str = r"C:\msys64\ucrt64\bin";
 
 fn main() {
@@ -84,14 +86,18 @@ fn game(zakuro: &Path, ours: &Path) -> Result<(PathBuf, String), String> {
     };
     loop {
         let out = Command::new(zakuro).arg("--title-id").arg(&rom).output().map_err(|e| format!("couldn't start Zakuro, {e}"))?;
-        if out.status.success() {
+        let code = product_code(&rom);
+        let other = code.as_deref().filter(|code| !code[6..].starts_with(PRODUCT));
+        if out.status.success() && other.is_none() {
             let title = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             let _ = std::fs::write(&saved, rom.to_string_lossy().as_bytes());
             return Ok((rom, title));
         }
         let said = String::from_utf8_lossy(&out.stderr).to_lowercase();
         println!();
-        if said.contains("encrypt") {
+        if let Some(code) = other {
+            println!("That file is another game ({code}), not Mario & Luigi: Superstar Saga + Bowser's Minions (CTR-P-{PRODUCT}x). Pick the right game.");
+        } else if said.contains("encrypt") {
             return Err("your game file is encrypted. Dump a DECRYPTED copy from your own 3DS with GodMode9, then run this again.".into());
         } else {
             println!("That file can't be read as a 3DS game: {}", said.trim());
@@ -99,6 +105,21 @@ fn game(zakuro: &Path, ours: &Path) -> Result<(PathBuf, String), String> {
         let _ = std::fs::remove_file(&saved);
         rom = pick_game()?;
     }
+}
+
+/// the product code in the game's header (CTR-P-XXXX), which sits in the first few KB of a .cia, .3ds, .cci or .cxi;
+/// None when it isn't there (the file is then left to Zakuro to judge)
+fn product_code(rom: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(rom).ok()?.take(1 << 20).read_to_end(&mut head).ok()?;
+    find_product_code(&head)
+}
+
+fn find_product_code(head: &[u8]) -> Option<String> {
+    head.windows(10).find(|w| {
+        w.starts_with(b"CTR-") && b"PNUT".contains(&w[4]) && w[5] == b'-' && w[6..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    }).map(|w| String::from_utf8_lossy(w).into_owned())
 }
 
 fn pick_game() -> Result<PathBuf, String> {
@@ -269,6 +290,16 @@ fn pause() {
 #[cfg(test)]
 mod remaster_tests {
     use super::*;
+
+    #[test]
+    fn product_codes() {
+        let mut head = vec![0u8; 16384];
+        head[14992..15002].copy_from_slice(b"CTR-P-BRMP");
+        assert_eq!(find_product_code(&head).as_deref(), Some("CTR-P-BRMP"));
+        head[14992..15002].copy_from_slice(b"CTR-P-AYMP");
+        assert!(!find_product_code(&head).unwrap()[6..].starts_with(PRODUCT));
+        assert_eq!(find_product_code(&[0u8; 64]), None);
+    }
 
     #[test]
     fn new_players_get_remaster_and_changes_stay() {
