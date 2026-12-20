@@ -1015,7 +1015,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..913e3ed 100644
+index 301e984..9af329f 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,16 @@ mod pro_controller;
@@ -1379,7 +1379,7 @@ index 301e984..913e3ed 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1898,35 @@ impl App {
+@@ -1700,12 +1898,36 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -1396,6 +1396,7 @@ index 301e984..913e3ed 100644
 +        let top_width = self.top_shape.width();
 +        let hud = &mut self.sonic_hud;
 +        self.mlss_hud.map = self.settings.map_size.scale();
++        self.mlss_hud.button_scale = self.settings.button_size.scale();
 +        let mlss_hud = &mut self.mlss_hud;
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
@@ -1429,7 +1430,7 @@ index 8a5163d..8bd1675 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..3f54769 100644
+index d3478f8..f39c3f4 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -730,6 +730,8 @@ impl Menus {
@@ -1441,7 +1442,7 @@ index d3478f8..3f54769 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -781,6 +783,15 @@ impl Menus {
+@@ -781,6 +783,24 @@ impl Menus {
                  ui.separator();
                  ui.heading("Interface");
                  ui.checkbox(&mut settings.show_fps, "Show the frame rate");
@@ -1454,10 +1455,19 @@ index d3478f8..3f54769 100644
 +                    })
 +                    .response
 +                    .on_hover_text("In the one-screen layout, how big the bottom screen's map shows over the top screen, or Off for no map (the MOVES button stays). F3 changes it while playing.");
++                egui::ComboBox::from_label("Superstar Saga: button size")
++                    .selected_text(settings.button_size.name())
++                    .show_ui(ui, |ui| {
++                        for size in crate::settings::ButtonSize::ALL {
++                            ui.selectable_value(&mut settings.button_size, size, size.name());
++                        }
++                    })
++                    .response
++                    .on_hover_text("In the one-screen layout, how big the bottom screen's buttons (SAVE, MENU, MOVES, jump, skip) show over the top screen. Smaller ones shrink into their corners and cover less of speech bubbles.");
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
-@@ -1086,7 +1097,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+@@ -1086,7 +1106,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
              }
          })
          .response
@@ -1468,10 +1478,10 @@ index d3478f8..3f54769 100644
  fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
 diff --git a/crates/zakuro/src/mlss.rs b/crates/zakuro/src/mlss.rs
 new file mode 100644
-index 0000000..f75095c
+index 0000000..6f0bcb8
 --- /dev/null
 +++ b/crates/zakuro/src/mlss.rs
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,535 @@
 +//! Mario & Luigi: Superstar Saga + Bowser's Minions (3DS): the one-screen remaster layout.
 +//!
 +//! While exploring, in battles and in story scenes the bottom screen is only a backdrop (black, or a wooden board)
@@ -1727,19 +1737,31 @@ index 0000000..f75095c
 +}
 +
 +/// where a button from the bottom screen goes on the top screen (console pixels, top_width wide), w/ the map
-+/// that size against the bottom screen's (0 for none): None when it doesn't show
-+fn place(button: &Button, top_width: f32, map: f32) -> Option<[f32; 4]> {
++/// that size against the bottom screen's (0 for none) and the other buttons shrunk to `small` (0 or 1: full
++/// size), each into its own corner: None when it doesn't show
++fn place(button: &Button, top_width: f32, map: f32, small: f32) -> Option<[f32; 4]> {
 +    let [x, y, width, height] = button.at.map(|v| v as f32);
++    let s = if small > 0.0 && small < 1.0 { small } else { 1.0 };
++    let (w, h) = (width * s, height * s);
 +    Some(match button.spot {
-+        // the same corner, the same gap from the nearest side, the same height
-+        Spot::Side => [if x + width / 2.0 < WIDTH as f32 / 2.0 { x } else { top_width - (WIDTH as f32 - x) }, y, width, height],
-+        Spot::Foot(left) => [left, y, width, height],
++        // the same corner, the same gap from the nearest side, the side it's nearest kept
++        Spot::Side => [
++            if x + width / 2.0 < WIDTH as f32 / 2.0 { x } else { top_width - (WIDTH as f32 - x) + width - w },
++            if y + height / 2.0 < HEIGHT as f32 / 2.0 { y } else { y + height - h },
++            w,
++            h,
++        ],
++        // along the foot: SAVE and MENU packed into the left corner, MOVES its right edge kept
++        Spot::Foot(left) if left < WIDTH as f32 / 2.0 => [left * s, y + height - h, w, h],
++        Spot::Foot(left) => [left + width - w, y + height - h, w, h],
 +        Spot::Panel => {
 +            let size = if button.map { map } else { map.max(MOVES_SMALLEST) };
 +            if size <= 0.0 {
 +                return None;
 +            }
-+            [SAVE[0] as f32, SAVE[1] as f32 - 2.0 - height * size, width * size, height * size]
++            // just above the strip, which sinks as it shrinks
++            let strip_top = SAVE[1] as f32 + SAVE[3] as f32 * (1.0 - s);
++            [SAVE[0] as f32 * s, strip_top - 2.0 - height * size, width * size, height * size]
 +        }
 +    })
 +}
@@ -1755,6 +1777,8 @@ index 0000000..f75095c
 +    against: u8,
 +    /// the map's size over the top screen against the bottom screen's, 0 for none (the settings')
 +    pub map: f32,
++    /// the other buttons' size against the bottom screen's, 0 (unset) or 1 full size (the settings')
++    pub button_scale: f32,
 +}
 +
 +impl Hud {
@@ -1790,7 +1814,7 @@ index 0000000..f75095c
 +    }
 +
 +    pub fn reset(&mut self) {
-+        *self = Hud { map: self.map, ..Hud::default() };
++        *self = Hud { map: self.map, button_scale: self.button_scale, ..Hud::default() };
 +    }
 +
 +    /// the bottom screen point a click at (x, y) on the top screen (console pixels, top_width wide) touches, if
@@ -1800,7 +1824,7 @@ index 0000000..f75095c
 +            return None;
 +        }
 +        self.buttons.iter().find_map(|button| {
-+            let [left, up, width, height] = place(button, top_width, self.map)?;
++            let [left, up, width, height] = place(button, top_width, self.map, self.button_scale)?;
 +            (x >= left && y >= up && x < left + width && y < up + height).then(|| {
 +                let (sx, sy) = (button.at[2] as f32 / width, button.at[3] as f32 / height);
 +                let (bx, by) = (button.at[0] as f32 + (x - left) * sx, button.at[1] as f32 + (y - up) * sy);
@@ -1828,7 +1852,7 @@ index 0000000..f75095c
 +        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("superstar saga buttons")));
 +        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 +        for (button, texture) in self.buttons.iter().zip(&self.textures) {
-+            let Some([x, y, width, height]) = place(button, top_width, self.map) else { continue };
++            let Some([x, y, width, height]) = place(button, top_width, self.map, self.button_scale) else { continue };
 +            let at = egui::Rect::from_min_size(top.min + egui::vec2(x * scale, y * scale), egui::vec2(width * scale, height * scale));
 +            painter.image(texture.id(), at, uv, egui::Color32::WHITE);
 +        }
@@ -1871,7 +1895,7 @@ index 0000000..f75095c
 +        assert!(!hud.update(&bottom) && hud.update(&bottom), "two looks change it");
 +        assert_eq!(hud.layout(zakuro_gpu::ScreenLayout::SideBySide), zakuro_gpu::ScreenLayout::TopOnly);
 +        // the right side's buttons keep their gap from the right edge of a 16:9 top screen
-+        let [x, y, ..] = place(&buttons[0], 426.0, 0.5).unwrap();
++        let [x, y, ..] = place(&buttons[0], 426.0, 0.5, 1.0).unwrap();
 +        assert_eq!((x, y), (426.0 - (320.0 - buttons[0].at[0] as f32), buttons[0].at[1] as f32));
 +        // a click in the action button touches it
 +        let (bx, by) = hud.press(x + 20.0, y + 20.0, 426.0).expect("on the button");
@@ -1918,7 +1942,7 @@ index 0000000..f75095c
 +        let spots: Vec<Spot> = buttons.iter().map(|b| b.spot).collect();
 +        assert_eq!(spots, vec![Spot::Foot(SAVE[0] as f32), Spot::Foot(MENU[0] as f32), Spot::Side], "no MOVES: it's board");
 +        // the strip's clear of the hearts at the top screen's bottom right (from x 290)
-+        let [x, _, width, _] = place(&buttons[1], 400.0, 0.5).unwrap();
++        let [x, _, width, _] = place(&buttons[1], 400.0, 0.5, 1.0).unwrap();
 +        assert!(x + width <= 290.0);
 +    }
 +
@@ -1940,15 +1964,15 @@ index 0000000..f75095c
 +        assert_eq!(buttons.len(), 4, "SAVE, MENU, MOVES and the panel");
 +        let panel = buttons.iter().find(|b| b.spot == Spot::Panel).expect("a panel");
 +        assert!(!panel.map, "the board's see-through");
-+        let [x, y, width, height] = place(panel, 400.0, 0.5).unwrap();
++        let [x, y, width, height] = place(panel, 400.0, 0.5, 1.0).unwrap();
 +        assert!(width <= 160.0 && y + height <= SAVE[1] as f32 && y >= 0.0, "{x} {y} {width} {height}");
 +        // a click in the panel's last move touches that move on the bottom screen
 +        let (bx, by) = hud.press(x + width * 0.9, y + height * 0.85, 400.0).expect("in the panel");
 +        assert!((242..306).contains(&bx) && (136..186).contains(&by), "{bx} {by}");
 +        let moves = buttons.iter().find(|b| b.spot == Spot::Foot(MOVES_AT)).expect("MOVES");
-+        let [mx, _, mw, _] = place(moves, 400.0, 0.5).unwrap();
++        let [mx, _, mw, _] = place(moves, 400.0, 0.5, 1.0).unwrap();
 +        // w/ the map off the board of moves still shows, small
-+        let [.., small, _] = place(panel, 400.0, 0.0).unwrap();
++        let [.., small, _] = place(panel, 400.0, 0.0, 1.0).unwrap();
 +        assert!(small < width);
 +        assert!(mx + mw <= 290.0);
 +        let (bx, by) = hud.press(mx + 30.0, 225.0, 400.0).expect("on MOVES");
@@ -1964,15 +1988,33 @@ index 0000000..f75095c
 +        assert_eq!((panel.at[2], panel.at[3]), (WIDTH, ABOVE));
 +        assert!(panel.map);
 +        // the map's size is the player's, or none
-+        let [.., large, _] = place(panel, 400.0, 0.66).unwrap();
-+        let [.., small, _] = place(panel, 400.0, 0.38).unwrap();
++        let [.., large, _] = place(panel, 400.0, 0.66, 1.0).unwrap();
++        let [.., small, _] = place(panel, 400.0, 0.38, 1.0).unwrap();
 +        assert!(large > small);
-+        assert!(place(panel, 400.0, 0.0).is_none());
++        assert!(place(panel, 400.0, 0.0, 1.0).is_none());
 +        let mut hud = Hud { map: 0.0, ..Hud::default() };
 +        hud.update(&bottom);
 +        hud.update(&bottom);
 +        assert!(hud.plain);
 +        assert_eq!(hud.press(60.0, 150.0, 400.0), None, "no map, nothing to click there");
++    }
++
++    #[test]
++    fn small_buttons_stay_in_their_corners_and_still_click() {
++        let button = |at: [usize; 4]| Button { at, picture: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]), spot: Spot::Side, map: false };
++        // a jump button at the lower right, a skip button at the upper left
++        let (jump, skip) = (button([250, 160, 60, 60]), button([8, 8, 40, 24]));
++        let [fx, fy, fw, fh] = place(&jump, 400.0, 0.5, 1.0).unwrap();
++        let [x, y, w, h] = place(&jump, 400.0, 0.5, 0.5).unwrap();
++        assert!((w - fw / 2.0).abs() < 0.01 && (h - fh / 2.0).abs() < 0.01, "half size");
++        assert!((x + w - (fx + fw)).abs() < 0.01 && (y + h - (fy + fh)).abs() < 0.01, "its lower right corner kept");
++        assert_eq!(place(&skip, 400.0, 0.5, 0.5).unwrap()[..2], place(&skip, 400.0, 0.5, 1.0).unwrap()[..2], "its upper left corner kept");
++        // unset (0) is full size
++        assert_eq!(place(&jump, 400.0, 0.5, 0.0), place(&jump, 400.0, 0.5, 1.0));
++        // a click in the small jump button touches the jump button's middle on the bottom screen
++        let hud = Hud { plain: true, buttons: vec![jump], button_scale: 0.5, ..Hud::default() };
++        assert_eq!(hud.press(x + w / 2.0, y + h / 2.0, 400.0), Some((280, 190)));
++        assert_eq!(hud.press(fx + 1.0, fy + 1.0, 400.0), None, "the full size spot's free now");
 +    }
 +}
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
@@ -2397,7 +2439,7 @@ index 6d8b6b7..4b99572 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..d5f4e51 100644
+index 5f8d429..d081545 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -26,10 +26,13 @@ pub enum Screens {
@@ -2449,7 +2491,7 @@ index 5f8d429..d5f4e51 100644
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  #[serde(rename_all = "snake_case")]
  pub enum TopShape {
-@@ -163,6 +170,44 @@ impl TopShape {
+@@ -163,6 +170,76 @@ impl TopShape {
      }
  }
  
@@ -2491,10 +2533,42 @@ index 5f8d429..d5f4e51 100644
 +    }
 +}
 +
++/// Superstar Saga's buttons over the top screen in the one-screen layout (SAVE, MENU, MOVES, jump, skip): their
++/// size, each shrunk into its own corner, so they cover less of the picture and of speech bubbles
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ButtonSize {
++    Small,
++    Medium,
++    #[default]
++    Full,
++}
++
++impl ButtonSize {
++    pub const ALL: [ButtonSize; 3] = [ButtonSize::Small, ButtonSize::Medium, ButtonSize::Full];
++
++    pub fn name(self) -> &'static str {
++        match self {
++            ButtonSize::Small => "Small",
++            ButtonSize::Medium => "Medium",
++            ButtonSize::Full => "Full",
++        }
++    }
++
++    /// their size against the bottom screen's
++    pub fn scale(self) -> f32 {
++        match self {
++            ButtonSize::Small => 0.5,
++            ButtonSize::Medium => 0.75,
++            ButtonSize::Full => 1.0,
++        }
++    }
++}
++
  /// how the top screen's 3D shows, for games that draw it
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  #[serde(rename_all = "snake_case")]
-@@ -560,12 +605,20 @@ pub struct Settings {
+@@ -560,12 +637,23 @@ pub struct Settings {
      pub stereo: Stereo3d,
      /// how deep games draw the 3D, the console's slider, 0 to 100
      pub depth_3d: u32,
@@ -2512,10 +2586,13 @@ index 5f8d429..d5f4e51 100644
 +    /// Superstar Saga: the map's size over the top screen in the one-screen layout, F3 changes it
 +    #[serde(default, deserialize_with = "or_default")]
 +    pub map_size: MapSize,
++    /// Superstar Saga: the buttons' size over the top screen in the one-screen layout
++    #[serde(default, deserialize_with = "or_default")]
++    pub button_size: ButtonSize,
      /// a picture behind the library
      pub background: Option<PathBuf>,
      /// how much of it shows, 0 to 1
-@@ -612,10 +665,13 @@ impl Default for Settings {
+@@ -612,10 +700,14 @@ impl Default for Settings {
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
              depth_3d: 50,
@@ -2526,10 +2603,11 @@ index 5f8d429..d5f4e51 100644
              show_fps: false,
 +            skip_intro_logos: true,
 +            map_size: MapSize::Medium,
++            button_size: ButtonSize::Full,
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -749,6 +805,16 @@ fn path() -> Option<PathBuf> {
+@@ -749,6 +841,16 @@ fn path() -> Option<PathBuf> {
  mod tests {
      use super::*;
  

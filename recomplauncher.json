@@ -78,6 +78,18 @@
       "defaults": { "map_size": "\"medium\"" }
     },
     {
+      "id": "button_size",
+      "label": "Button Size",
+      "group": "Graphics",
+      "help": "In the one-screen layout, how big the bottom screen's buttons (Jump, SAVE, MENU, MOVES, the R skip) show over the top screen. Smaller ones shrink into their corners, so they cover less of speech bubbles.",
+      "choices": [
+        { "label": "Full", "set": { "button_size": "\"full\"" } },
+        { "label": "Medium", "set": { "button_size": "\"medium\"" } },
+        { "label": "Small", "set": { "button_size": "\"small\"" } }
+      ],
+      "defaults": { "button_size": "\"full\"" }
+    },
+    {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",
       "help": "16:9 or 21:9 shows more of the world at the sides (native widescreen: nothing is stretched, the HUD and text keep their shape). 3DS keeps the console's shape.",
       "choices": [

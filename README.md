@@ -34,7 +34,8 @@
   Jump, Mini, Dunk, Hammer, Tickle, Dash, Thunder, Fire): these show over the top screen too, at the
   bottom left, with **SAVE**, **MENU** and **MOVES** / **Mini Map** along the bottom. Click a move to
   pick it. **F3** changes the map's size (Small, Medium, Large or Off); it's also in Zakuro's menu
-  and RecompLauncher's settings. When the bottom screen shows more (the menu, shops, Bowser's
+  and RecompLauncher's settings. If the buttons cover speech bubbles, set **Button Size** to Medium
+  or Small (Zakuro's menu or RecompLauncher's settings): they shrink into their corners. When the bottom screen shows more (the menu, shops, Bowser's
   Minions) both screens come back by themselves. **F2** switches to the classic two-screen layouts.
 - **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
 - **Extras:** **F2** cycles the screen layouts, **Tab** fast-forwards, save states on **F5 / F8**,
