@@ -68,8 +68,9 @@
       "id": "map_size",
       "label": "Map Size",
       "group": "Graphics",
-      "help": "In the one-screen layout, how big the bottom screen's map shows over the top screen, or Off for no map (the MOVES button and the board of moves stay). F3 changes it while playing.",
+      "help": "In the one-screen layout, how big the bottom screen's map shows over the top screen, or Off for no map (the MOVES button and the board of moves stay). F3 changes it while playing, and a controller's left stick click hides it and brings it back.",
       "choices": [
+        { "label": "Tiny", "set": { "map_size": "\"tiny\"" } },
         { "label": "Small", "set": { "map_size": "\"small\"" } },
         { "label": "Medium", "set": { "map_size": "\"medium\"" } },
         { "label": "Large", "set": { "map_size": "\"large\"" } },
@@ -88,6 +89,17 @@
         { "label": "Small", "set": { "button_size": "\"small\"" } }
       ],
       "defaults": { "button_size": "\"full\"" }
+    },
+    {
+      "id": "hide_save_menu",
+      "label": "Hide SAVE and MENU",
+      "group": "Graphics",
+      "help": "In the one-screen layout, leaves the SAVE and MENU buttons off the top screen, so they cover nothing. Turn it off again to use them.",
+      "choices": [
+        { "label": "Off", "set": { "hide_save_menu": "false" } },
+        { "label": "On", "set": { "hide_save_menu": "true" } }
+      ],
+      "defaults": { "hide_save_menu": "false" }
     },
     {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",

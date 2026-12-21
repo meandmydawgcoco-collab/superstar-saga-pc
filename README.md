@@ -33,7 +33,7 @@
   Later in the game the touch screen holds the **map** and the **board of Bros. moves** (Spin, High,
   Jump, Mini, Dunk, Hammer, Tickle, Dash, Thunder, Fire): these show over the top screen too, at the
   bottom left, with **SAVE**, **MENU** and **MOVES** / **Mini Map** along the bottom. Click a move to
-  pick it. **F3** changes the map's size (Small, Medium, Large or Off); it's also in Zakuro's menu
+  pick it. **F3** changes the map's size (Tiny, Small, Medium, Large or Off), and a controller's left stick click hides the map and brings it back; it's also in Zakuro's menu
   and RecompLauncher's settings. If the buttons cover speech bubbles, set **Button Size** to Medium
   or Small (Zakuro's menu or RecompLauncher's settings): they shrink into their corners. When the bottom screen shows more (the menu, shops, Bowser's
   Minions) both screens come back by themselves. **F2** switches to the classic two-screen layouts.
@@ -94,7 +94,8 @@ On the keyboard:
 | Esc | Zakuro's menu (settings, controls, save states) |
 | F5 / F8 | Save state / load state |
 | F2 or F9 / F10 | Change how the two screens are arranged |
-| F3 | Map size over the top screen: Small, Medium, Large, Off |
+| F3 | Map size over the top screen: Tiny, Small, Medium, Large, Off |
+| Left stick click (controller) | Hide the map / bring it back at the same size |
 | F11 | Full screen on and off |
 | Tab (held) | Fast forward |
 
