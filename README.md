@@ -9,7 +9,8 @@
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 **Mario & Luigi: Superstar Saga + Bowser's Minions** for the **Nintendo 3DS** running natively on
-**Windows**, using static recompilation. Made and tested with the European version.
+**Windows** (and, new and still untested, **Linux**: see `README-LINUX.txt` in the release), using static
+recompilation. Made and tested with the European version.
 
 > ## 🎮 BRING YOUR OWN GAME
 >
