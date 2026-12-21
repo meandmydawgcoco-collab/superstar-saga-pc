@@ -11,7 +11,7 @@
     }
   ],
   "prepare": {
-    "program": ["zakuro.exe"],
+    "program": ["zakuro.exe", "zakuro", "Play-Superstar-Saga-linux-x86_64.AppImage"],
     "args": ["--recompile", "{input:game}"],
     "label": "Recompiling the game's code for your PC (about 20 minutes, once)",
     "done": ["{data}/3dsrecomp/recompiled.done"],
@@ -26,7 +26,7 @@
     ]
   },
   "start": {
-    "program": ["zakuro.exe"],
+    "program": ["zakuro.exe", "zakuro", "Play-Superstar-Saga-linux-x86_64.AppImage"],
     "args": ["--fullscreen", "{input:game}"]
   },
   "config": [
@@ -146,6 +146,10 @@
       "defaults": { "show_fps": "false" }
     }
   ],
+  "system": {
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.35" }
+  },
   "saves": ["{data}/zakuro/user/savedata/00040000001B9000"],
   "folders": {
     "logs": [{ "path": "{data}/zakuro" }],

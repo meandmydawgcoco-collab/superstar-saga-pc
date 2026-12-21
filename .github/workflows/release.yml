@@ -71,11 +71,68 @@ jobs:
           name: SuperstarSagaPC-windows
           path: dist/SuperstarSagaPC-v*-Windows-x64.zip
           if-no-files-found: error
+
+  linux:
+    needs: no-game-files
+    runs-on: ubuntu-latest
+    # on an old system, programs run on systems as new as the one that built them or newer
+    container: ubuntu:22.04
+    steps:
+      - name: Tools and sound library headers
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates clang curl file git libasound2-dev libudev-dev libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 libxrandr2 pkg-config x11-utils xvfb xz-utils zsync
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build
+        shell: bash
+        run: scripts/make-release.sh ${{ steps.version.outputs.version }}
+      # started once packed: it has to run, with no game, and open a window
+      - name: Try it
+        shell: bash
+        run: |
+          export RUST_LOG=info
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/Play-Superstar-Saga-linux-x86_64.AppImage --test-pattern --headless 1 --mute
+          # its window opens on a system without X11's keyboard library too
+          dpkg --remove --force-depends libxkbcommon-x11-0
+          Xvfb :9 -screen 0 1280x720x24 & sleep 2
+          DISPLAY=:9 APPIMAGE_EXTRACT_AND_RUN=1 timeout 15 dist/Play-Superstar-Saga-linux-x86_64.AppImage --mute > window.log 2>&1 & sleep 10
+          DISPLAY=:9 xwininfo -root -tree | grep -q '"Zakuro"' || { cat window.log; echo "::error::the AppImage showed no window"; exit 1; }
+          mkdir try && tar xzf dist/SuperstarSagaPC-v*-Linux-x86_64.tar.gz -C try
+          try/SuperstarSagaPC-v*-Linux-x86_64/zakuro --test-pattern --headless 1 --mute
+          # only the program, the manifest and text in the tar
+          bad="$(find try -type f ! -name zakuro ! -name '*.json' ! -name '*.txt')"
+          [ -z "$bad" ] || { echo "::error::unexpected files: $bad"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperstarSagaPC-linux
+          path: |
+            dist/SuperstarSagaPC-v*-Linux-x86_64.tar.gz
+            dist/Play-Superstar-Saga-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Draft release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          notes="docs/release-notes/v${{ steps.version.outputs.version }}.md"
-          gh release create "$GITHUB_REF_NAME" dist/SuperstarSagaPC-v*-Windows-x64.zip --draft --title "Superstar Saga PC $GITHUB_REF_NAME" --notes-file "$notes"
+          version="$(tr -d '\r\n' < VERSION)"
+          notes="docs/release-notes/v$version.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --title "Superstar Saga PC $GITHUB_REF_NAME" --notes-file "$notes"

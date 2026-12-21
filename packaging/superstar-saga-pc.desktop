@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Play Superstar Saga
+Comment=Mario & Luigi: Superstar Saga + Bowser's Minions from your own copy
+Exec=zakuro %f
+Icon=superstar-saga-pc
+Categories=Game;
+Terminal=false
