@@ -36,7 +36,9 @@ recompilation. Made and tested with the European version.
   bottom left, with **SAVE**, **MENU** and **MOVES** / **Mini Map** along the bottom. Click a move to
   pick it. **F3** changes the map's size (Tiny, Small, Medium, Large or Off), and a controller's left stick click hides the map and brings it back; it's also in Zakuro's menu
   and RecompLauncher's settings. If the buttons cover speech bubbles, set **Button Size** to Medium
-  or Small (Zakuro's menu or RecompLauncher's settings): they shrink into their corners. When the bottom screen shows more (the menu, shops, Bowser's
+  or Small (Zakuro's menu or RecompLauncher's settings): they shrink into their corners.
+  **Buttons at the Top Right** puts all of them and the map together in the top right corner instead. In battles the
+  brothers' stat cards no longer take a second screen; the how-to of an attack, items and Bros. Attacks still do. When the bottom screen shows more (the menu, shops, Bowser's
   Minions) both screens come back by themselves. **F2** switches to the classic two-screen layouts.
 - **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
 - **Extras:** **F2** cycles the screen layouts, **Tab** fast-forwards, save states on **F5 / F8**,

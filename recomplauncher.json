@@ -102,6 +102,17 @@
       "defaults": { "hide_save_menu": "false" }
     },
     {
+      "id": "buttons_top_right",
+      "label": "Buttons at the Top Right",
+      "group": "Graphics",
+      "help": "In the one-screen layout, puts every button and the map together in the top right corner, instead of each in its own corner. Goes well with a smaller Button Size.",
+      "choices": [
+        { "label": "Off", "set": { "buttons_top_right": "false" } },
+        { "label": "On", "set": { "buttons_top_right": "true" } }
+      ],
+      "defaults": { "buttons_top_right": "false" }
+    },
+    {
       "id": "shape", "label": "Top Screen Shape", "group": "Graphics",
       "help": "16:9 or 21:9 shows more of the world at the sides (native widescreen: nothing is stretched, the HUD and text keep their shape). 3DS keeps the console's shape.",
       "choices": [
