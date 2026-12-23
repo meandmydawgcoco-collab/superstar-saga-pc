@@ -190,7 +190,7 @@ index b60cb43..2e95e52 100644
          ] {
              let (top, bottom) = layout(1000, 1000, arrangement, ScreenOrientation::North, TOP_WIDTH, true);
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..bba9113 100644
+index 2b4a1e9..dd0fbec 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,6 +20,7 @@ pub mod shader;
@@ -201,6 +201,17 @@ index 2b4a1e9..bba9113 100644
  
  use format::ColorFormat;
  pub use interpolation::Matches;
+@@ -831,8 +832,8 @@ impl Gpu {
+         let _ = (memory, addr, len);
+     }
+ 
+-    /// makes guest memory hold what the host GPU drew of the depth buffers over a range, for the CPU reading there
+-    /// the CPU reads color buffers as memory holds them
++    /// makes guest memory hold what the host GPU drew of the depth buffers and finished screens over a range, for the CPU reading there
++    /// the CPU reads other color buffers as memory holds them
+     pub fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+         #[cfg(feature = "vulkan")]
+         if let Some(hardware) = self.resources.hardware.as_mut() {
 @@ -1087,6 +1088,142 @@ impl Gpu {
      /// kept out of write_internal, where every write paid for the stack a draw needs
      #[inline(never)]
@@ -492,6 +503,44 @@ index 97e2f48..7c721cd 100644
  /// the vertices of each triangle out of count of them, for a list, a strip (1) or a fan (2)
  fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
      match topology {
+diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
+index 617c3c5..caf7a11 100644
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -588,7 +588,7 @@ impl Surface {
+         self.drew((0, self.height));
+     }
+ 
+-    /// has the CPU's reads of the rows drawn ask for them first, till guest memory gets them, draw only does it for depth buffers
++    /// has the CPU's reads of the rows drawn ask for them first, till guest memory gets them, done for depth buffers and finished screens
+     fn guard<M: GpuMemory>(&mut self, memory: &mut M) {
+         let row = self.row_bytes();
+         if let Some((addr, len)) = widen(&mut self.guarded, self.dirty, self.addr, row) {
+@@ -4268,10 +4268,10 @@ impl Hardware {
+         self.sync_where(memory, addr, len, |_| true)
+     }
+ 
+-    /// same over the depth buffers alone, for the CPU reading where a depth buffer was drawn
+-    /// the color buffers there it reads as memory holds them (see draw), even over memory a depth buffer had b4
++    /// same over the depth buffers and the finished screens (the only linear ones) alone, for the CPU reading where one was drawn
++    /// the other color buffers there it reads as memory holds them (see draw), even over memory a depth buffer had b4
+     pub(crate) fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
+-        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)))
++        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)) || !surface.tiled)
+     }
+ 
+     fn sync_where<M: GpuMemory>(
+@@ -4391,6 +4391,10 @@ impl Hardware {
+             self.surfaces[target].twin_changed();
+         }
+         self.surfaces[target].changed();
++        // a finished screen, which a title can copy w/ the CPU: Superstar Saga breaks it to pieces when a battle starts
++        if !t.output_tiled {
++            self.surfaces[target].guard(memory);
++        }
+         self.surfaces[target].guard_writes(memory);
+         self.overdrawn(target, (0, self.surfaces[target].height), None);
+         self.capture(target)?;
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
 index 0000000..3ad6cee
