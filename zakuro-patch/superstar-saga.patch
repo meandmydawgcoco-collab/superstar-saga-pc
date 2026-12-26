@@ -995,7 +995,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/gamepad.rs b/crates/zakuro/src/gamepad.rs
-index 8547446..3a23db8 100644
+index 8547446..2527181 100644
 --- a/crates/zakuro/src/gamepad.rs
 +++ b/crates/zakuro/src/gamepad.rs
 @@ -4,7 +4,7 @@
@@ -1007,12 +1007,17 @@ index 8547446..3a23db8 100644
  use crate::settings::PadButtons;
  
  /// how far a stick has to lean b4 it counts, some rest a bit off center
-@@ -18,11 +18,15 @@ pub struct Gamepads {
+@@ -18,11 +18,20 @@ pub struct Gamepads {
      pro: Controllers,
      /// the buttons they held at the last poll, to tell which got pressed since
      pro_held: Vec<Button>,
 +    /// rumbles playing, kept till they're done (dropping one stops it)
 +    rumbles: Vec<(gilrs::ff::Effect, std::time::Instant)>,
++    /// the controllers read from their reports last time, and what's to be told about any that came or went
++    seen: Vec<(String, &'static str)>,
++    notices: Vec<String>,
++    /// one that gilrs and the reports both know is told about once: whose it was, did it come or go, and when
++    told: Option<(u16, bool, std::time::Instant)>,
  }
  
 -/// is gilrs's reading of a controller left out, a Pro Controller's while one is read from its reports
@@ -1025,12 +1030,12 @@ index 8547446..3a23db8 100644
  }
  
  impl Gamepads {
-@@ -30,7 +34,35 @@ impl Gamepads {
+@@ -30,7 +39,35 @@ impl Gamepads {
          let gilrs = Gilrs::new()
              .inspect_err(|error| log::warn!("controllers are not available, {error}"))
              .ok();
 -        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new() }
-+        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new(), rumbles: Vec::new() }
++        Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new(), rumbles: Vec::new(), seen: Vec::new(), notices: Vec::new(), told: None }
 +    }
 +
 +    /// shakes every controller that can: the big (strong) and small (weak) motors, 0 to 65535, for ms milliseconds
@@ -1062,7 +1067,7 @@ index 8547446..3a23db8 100644
      }
  
      pub fn set_buttons(&mut self, buttons: PadButtons) {
-@@ -39,6 +71,9 @@ impl Gamepads {
+@@ -39,26 +76,65 @@ impl Gamepads {
  
      /// takes in what the controllers did since the last call and returns the buttons pressed meanwhile
      pub fn poll(&mut self) -> Vec<Button> {
@@ -1071,8 +1076,66 @@ index 8547446..3a23db8 100644
 +        self.rumbles.retain(|(_, until)| *until > now);
          let mut pressed = Vec::new();
          let reports = self.pro.reports();
++        let mut changes: Vec<(String, bool, u16)> = Vec::new();
++        let present = self.pro.present();
++        for (from, to, came) in [(&self.seen, &present, true), (&present, &self.seen, false)] {
++            changes.extend(to.iter().filter(|(path, _)| !from.iter().any(|(other, _)| other == path)).map(|(_, name)| (name.to_string(), came, if *name == "Pro Controller" { NINTENDO } else { SONY })));
++        }
++        self.seen = present;
          if let Some(gilrs) = &mut self.gilrs {
-@@ -85,7 +120,7 @@ impl Gamepads {
+             while let Some(event) = gilrs.next_event() {
+                 match event.event {
+                     EventType::ButtonPressed(button, _) if !left_out(&gilrs.gamepad(event.id), &reports) => pressed.push(button),
+                     EventType::Connected => {
+-                        log::info!("controller connected, {}", gilrs.gamepad(event.id).name());
++                        let pad = gilrs.gamepad(event.id);
++                        log::info!("controller connected, {}", pad.name());
++                        changes.push((pad.name().to_owned(), true, pad.vendor_id().unwrap_or(0)));
++                    }
++                    EventType::Disconnected => {
++                        let pad = gilrs.gamepad(event.id);
++                        log::info!("controller disconnected, {}", pad.name());
++                        changes.push((pad.name().to_owned(), false, pad.vendor_id().unwrap_or(0)));
+                     }
+-                    EventType::Disconnected => log::info!("controller disconnected"),
+                     _ => {}
+                 }
+             }
+         }
++        for (name, came, vendor) in changes {
++            self.tell(&name, came, vendor);
++        }
+         let held: Vec<Button> = reports.iter().flat_map(|report| report.buttons.iter().copied()).collect();
+         pressed.extend(held.iter().filter(|button| !self.pro_held.contains(button)));
+         self.pro_held = held;
+         pressed
+     }
+ 
++    /// keeps what to say about a controller that came or went, Sony's and Nintendo's once though two readers see them
++    fn tell(&mut self, name: &str, came: bool, vendor: u16) {
++        let twice = [SONY, NINTENDO].contains(&vendor)
++            && self.told.is_some_and(|(whose, how, at)| whose == vendor && how == came && at.elapsed() < std::time::Duration::from_secs(4));
++        if !twice {
++            self.notices.push(notice(name, came));
++            self.told = Some((vendor, came, std::time::Instant::now()));
++        }
++    }
++
++    /// what's to be told about controllers that came or went since the last call
++    pub fn take_notices(&mut self) -> Vec<String> {
++        std::mem::take(&mut self.notices)
++    }
++
++    /// is a controller in use now, a button held or a stick pushed
++    pub fn busy(&self) -> bool {
++        let state = self.apply(InputState::default());
++        !state.buttons.is_empty() || [state.circle_x, state.circle_y, state.c_stick_x, state.c_stick_y].iter().any(|axis| axis.abs() > 0.3)
++    }
++
+     /// does a controller hold button down
+     pub fn holding(&self, button: Button) -> bool {
+         let reports = self.pro.reports();
+@@ -85,7 +161,7 @@ impl Gamepads {
                  continue;
              }
              for (button, bound) in self.buttons.map() {
@@ -1081,7 +1144,104 @@ index 8547446..3a23db8 100644
                      state.buttons.set(button, true);
                  }
              }
-@@ -165,3 +200,21 @@ mod tests {
+@@ -122,8 +198,73 @@ fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2]) {
+     }
+ }
+ 
+-/// a controller button as a person would call it
++/// what's said about a controller that came or went
++fn notice(name: &str, came: bool) -> String {
++    let name = name.trim();
++    format!("{} {}", if name.is_empty() { "Controller" } else { name }, if came { "connected" } else { "disconnected" })
++}
++
++/// the kinds of controller a player can say they have, the first says where a button is instead of its name
++pub const STYLES: [&str; 4] = ["Any (by place)", "Xbox", "PlayStation", "Nintendo"];
++static STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// from now on buttons are called what this kind of controller calls them
++pub fn set_style(style: u8) {
++    STYLE.store(style, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// the two buttons that pause the game when pressed together, the first is off
++pub const PAUSES: [Option<(Button, Button)>; 5] = [
++    None,
++    Some((Button::North, Button::RightTrigger)),
++    Some((Button::Select, Button::RightTrigger)),
++    Some((Button::Select, Button::LeftTrigger)),
++    Some((Button::Select, Button::Start)),
++];
++
++/// a pair of PAUSES as it's shown
++pub fn pause_name(at: u8) -> String {
++    match PAUSES.get(usize::from(at)).copied().flatten() {
++        Some((first, second)) => format!("{} + {}", button_name(first), button_name(second)),
++        None => "Off".to_owned(),
++    }
++}
++
++/// a controller button as a person would call it, by the kind of controller they have
+ pub fn button_name(button: Button) -> &'static str {
++    let style = STYLE.load(std::sync::atomic::Ordering::Relaxed);
++    let own = match (style, button) {
++        (1, Button::South) | (3, Button::East) => "A",
++        (1, Button::East) | (3, Button::South) => "B",
++        (1, Button::West) | (3, Button::North) => "X",
++        (1, Button::North) | (3, Button::West) => "Y",
++        (1, Button::LeftTrigger) => "LB",
++        (1, Button::RightTrigger) => "RB",
++        (1, Button::LeftTrigger2) => "LT",
++        (1, Button::RightTrigger2) => "RT",
++        (1, Button::Select) => "View",
++        (1, Button::Start) => "Menu",
++        (2, Button::South) => "Cross",
++        (2, Button::East) => "Circle",
++        (2, Button::North) => "Triangle",
++        (2, Button::West) => "Square",
++        (2, Button::LeftTrigger) => "L1",
++        (2, Button::RightTrigger) => "R1",
++        (2, Button::LeftTrigger2) => "L2",
++        (2, Button::RightTrigger2) => "R2",
++        (2, Button::Select) => "Create / Share",
++        (2, Button::Start) => "Options",
++        (3, Button::LeftTrigger) => "L",
++        (3, Button::RightTrigger) => "R",
++        (3, Button::LeftTrigger2) => "ZL",
++        (3, Button::RightTrigger2) => "ZR",
++        (3, Button::Select) => "Minus",
++        (3, Button::Start) => "Plus",
++        _ => "",
++    };
++    if !own.is_empty() {
++        return own;
++    }
+     match button {
+         Button::South => "Bottom face",
+         Button::East => "Right face",
+@@ -153,6 +294,21 @@ mod tests {
+     use super::*;
+ 
+     /// w/ no controller, or no way to ask for one, the keyboard's input goes thru as it was
++    #[test]
++    fn a_controller_is_told_about_once() {
++        let mut gamepads = Gamepads::new(PadButtons::default());
++        gamepads.notices.clear();
++        gamepads.tell("Xbox Controller", true, 0x045E);
++        gamepads.tell("Xbox Controller", true, 0x045E);
++        // seen by both readers, but coming and going are two things
++        gamepads.tell("DualSense", true, SONY);
++        gamepads.tell("Wireless Controller", true, SONY);
++        gamepads.tell("DualSense", false, SONY);
++        gamepads.tell("", false, 1);
++        assert_eq!(gamepads.take_notices(), ["Xbox Controller connected", "Xbox Controller connected", "DualSense connected", "DualSense disconnected", "Controller disconnected"]);
++        assert!(gamepads.take_notices().is_empty());
++    }
++
+     #[test]
+     fn no_controller_leaves_the_keyboard_alone() {
+         let gamepads = Gamepads::new(PadButtons::default());
+@@ -165,3 +321,21 @@ mod tests {
          assert_eq!((applied.circle_x, applied.circle_y, applied.touch), (1.0, 0.0, Some((1, 2))));
      }
  }
@@ -1103,14 +1263,82 @@ index 8547446..3a23db8 100644
 +    }
 +    pulled
 +}
+diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
+index c35a919..968a3c7 100644
+--- a/crates/zakuro/src/gui.rs
++++ b/crates/zakuro/src/gui.rs
+@@ -9,6 +9,8 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+ 
+ pub struct Gui {
+     pub ctx: egui::Context,
++    /// keys a controller stands in for, given to egui w/ its next frame
++    keys: Vec<egui::Key>,
+     state: egui_winit::State,
+ }
+ 
+@@ -16,6 +18,15 @@ impl Gui {
+     pub fn new(window: &Window) -> Gui {
+         let ctx = egui::Context::default();
+         ctx.set_fonts(fonts(system_fonts()));
++        if cfg!(target_os = "android") {
++            // what a finger hits
++            ctx.all_styles_mut(|style| {
++                style.spacing.button_padding = egui::vec2(12.0, 8.0);
++                style.spacing.interact_size.y = 34.0;
++                style.spacing.item_spacing = egui::vec2(10.0, 8.0);
++                style.spacing.icon_width = 24.0;
++            });
++        }
+         let state = egui_winit::State::new(
+             ctx.clone(),
+             ViewportId::ROOT,
+@@ -24,7 +35,7 @@ impl Gui {
+             None,
+             Some(8192),
+         );
+-        Gui { ctx, state }
++        Gui { ctx, keys: Vec::new(), state }
+     }
+ 
+     /// hands egui an event, true when it wants it for itself
+@@ -41,9 +52,27 @@ impl Gui {
+         self.ctx.egui_wants_pointer_input()
+     }
+ 
++    /// presses a key for a controller. w/ nothing picked yet the first press picks the first thing there
++    pub fn press(&mut self, key: egui::Key) {
++        let picked = self.ctx.memory(|memory| memory.focused().is_some());
++        let arrow = matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight);
++        match (picked, arrow) {
++            (false, true) => self.keys.push(egui::Key::Tab),
++            (false, false) => {}
++            _ => self.keys.push(key),
++        }
++    }
++
+     /// runs the interface for a frame and returns what to draw
+     pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+-        let input = self.state.take_egui_input(window);
++        let mut input = self.state.take_egui_input(window);
++        // one a frame, egui moves once each
++        if !self.keys.is_empty() {
++            let key = self.keys.remove(0);
++            for pressed in [true, false] {
++                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
++            }
++        }
+         let mut output = self.ctx.run_ui(input, ui);
+         self.state.handle_platform_output(window, output.platform_output);
+         let pixels_per_point = output.pixels_per_point;
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..ed4ff96 100644
+index 301e984..9bccc54 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
-@@ -15,13 +15,16 @@ mod pro_controller;
+@@ -15,13 +15,17 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
++mod pad_panel;
 +mod portable;
 +mod sonic;
 +mod mlss;
@@ -1125,7 +1353,7 @@ index 301e984..ed4ff96 100644
  use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
  use winit::keyboard::{KeyCode, PhysicalKey};
  use winit::window::{Fullscreen, Window, WindowId};
-@@ -67,7 +70,44 @@ pub fn run(linked: Option<Linked>) {
+@@ -67,7 +71,44 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
@@ -1170,7 +1398,7 @@ index 301e984..ed4ff96 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -121,6 +161,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,6 +162,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          window: None,
          audio: None,
          mouse_down: false,
@@ -1178,7 +1406,7 @@ index 301e984..ed4ff96 100644
          tilting_from: None,
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
-@@ -130,6 +171,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -130,6 +172,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          spent: Spent::default(),
          paused: false,
          fast_forward_key: false,
@@ -1189,7 +1417,41 @@ index 301e984..ed4ff96 100644
          fast_forwarding: false,
          focused: true,
          next_shown: Instant::now(),
-@@ -202,6 +247,33 @@ fn show_folder(folder: &Path) {
+@@ -144,7 +190,15 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         wireless_reboot: None,
+         maximized_before_full_screen: false,
+         resize_after_full_screen: false,
++        pad_panel: pad_panel::PadPanel::default(),
++        panel_said: None,
++        panel_finger: None,
++        left_stick_down: None,
++        menu_held: zakuro_core::services::hid::PadState::empty(),
++        cursor_hidden: false,
+     };
++    gamepad::set_style(app.settings.pad_style);
++    app.settings.style_messages(&mut app.menus);
+ 
+     if let Some(frames) = app.options.headless {
+         app.start();
+@@ -185,6 +239,17 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+     }
+ }
+ 
++/// the menu's Settings tab: each group's title, its note, and its settings by their numbers
++const SETTING_GROUPS: [(&str, &str, &[usize]); 5] = [
++    ("Screens", "The layout, widescreen, and the map and buttons over the picture.", &[0, 1, 2, 3, 4, 5, 6]),
++    ("Picture", "The filter and FPS.", &[7, 8]),
++    ("Sound", "Volume.", &[9]),
++    ("Controls", "The keyboard's keys, the controller's buttons, and the mouse pointer.", &[14]),
++    ("On-screen messages", "How long they stay, how big they are, the time between them, and which controller was connected.", &[11, 12, 13, 10]),
++];
++/// Controls among them, it has the pages of keys and buttons too
++const CONTROLS: usize = 3;
++
+ /// opens a folder in the system's file manager
+ fn show_folder(folder: &Path) {
+     let program = if cfg!(windows) {
+@@ -202,6 +267,33 @@ fn show_folder(folder: &Path) {
  }
  
  /// the system's place for a program's data
@@ -1223,7 +1485,7 @@ index 301e984..ed4ff96 100644
  fn default_data_dir() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
      let dir = if cfg!(windows) {
-@@ -425,6 +497,8 @@ struct App {
+@@ -425,6 +517,8 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -1232,7 +1494,7 @@ index 301e984..ed4ff96 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -443,6 +517,14 @@ struct App {
+@@ -443,6 +537,26 @@ struct App {
      paused: bool,
      /// Tab is held down, for fast forward
      fast_forward_key: bool,
@@ -1242,12 +1504,24 @@ index 301e984..ed4ff96 100644
 +    sonic_hud: sonic::Hud,
 +    /// Superstar Saga's remaster layout: the bottom screen's buttons over the top screen
 +    mlss_hud: mlss::Hud,
++    /// the menu over the game
++    pad_panel: pad_panel::PadPanel,
++    /// a word on what just happened, shown in it for a moment
++    panel_said: Option<(String, Instant)>,
++    /// where a finger (or the mouse) went down in it, where it is now, and was it dragged
++    panel_finger: Option<((f32, f32), f32, bool)>,
++    /// buttons held as a menu closed, they stay out of the game till they're let go
++    menu_held: zakuro_core::services::hid::PadState,
++    /// the mouse pointer's hidden, a controller's in use
++    cursor_hidden: bool,
++    /// since when the left stick's held in: a click hides the map, held it opens the menu
++    left_stick_down: Option<Instant>,
 +    /// Superstar Saga: the map hidden for now by the left stick's click, its size kept
 +    map_hidden: bool,
      /// whether the window is in front, for --focus-pad
      focused: bool,
      /// the game runs as fast as it can, its sound left out
-@@ -547,7 +629,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +661,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -1256,7 +1530,30 @@ index 301e984..ed4ff96 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -614,6 +696,29 @@ impl ApplicationHandler for App {
+@@ -599,7 +713,10 @@ impl ApplicationHandler for App {
+             }
+             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
+             WindowEvent::MouseInput { state, button, .. } => {
+-                if button == MouseButton::Left {
++                if button == MouseButton::Left && self.pad_panel.open && !self.menus.over_game() {
++                    self.pad_panel.touch = false;
++                    self.panel_touch(self.cursor, if state == ElementState::Pressed { TouchPhase::Started } else { TouchPhase::Ended });
++                } else if button == MouseButton::Left {
+                     self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
+                     self.touch();
+                 }
+@@ -610,10 +727,57 @@ impl ApplicationHandler for App {
+                 }
+             }
+             WindowEvent::CursorMoved { position, .. } => {
++                let moved = self.cursor != (position.x as f32, position.y as f32);
+                 self.cursor = (position.x as f32, position.y as f32);
++                if moved && self.cursor_hidden {
++                    self.show_cursor(true);
++                }
++                if self.panel_finger.is_some() {
++                    self.panel_touch(self.cursor, TouchPhase::Moved);
++                }
                  self.touch();
                  self.tilt();
              }
@@ -1264,6 +1561,13 @@ index 301e984..ed4ff96 100644
 +            WindowEvent::Touch(Touch { phase, location, id, .. }) => {
 +                let position = (location.x as f32, location.y as f32);
 +                match phase {
++                    // a finger in the menu picks, drags its list and answers
++                    phase if self.pad_panel.open && !self.menus.over_game() && self.finger.is_none_or(|finger| finger == id) => {
++                        self.pad_panel.touch = true;
++                        self.finger = matches!(phase, TouchPhase::Started | TouchPhase::Moved).then_some(id);
++                        self.cursor = position;
++                        self.panel_touch(position, phase);
++                    }
 +                    TouchPhase::Started if self.finger.is_none() => {
 +                        self.finger = Some(id);
 +                        self.cursor = position;
@@ -1283,10 +1587,20 @@ index 301e984..ed4ff96 100644
 +                    _ => {}
 +                }
 +            }
++            // the wheel goes up and down the menu's rows
++            WindowEvent::MouseWheel { delta, .. } if self.pad_panel.open && !self.menus.over_game() => {
++                let lines = match delta {
++                    winit::event::MouseScrollDelta::LineDelta(_, lines) => lines,
++                    winit::event::MouseScrollDelta::PixelDelta(by) => by.y as f32 / 24.0,
++                };
++                if lines != 0.0 {
++                    self.panel_button(if lines > 0.0 { gilrs::Button::DPadUp } else { gilrs::Button::DPadDown });
++                }
++            }
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -781,6 +886,7 @@ impl App {
+@@ -781,6 +945,7 @@ impl App {
              self.menus.message = Some(notes.join("\n\n"));
          }
          self.game = Some(game);
@@ -1294,10 +1608,50 @@ index 301e984..ed4ff96 100644
          // the new game's cameras see what the settings say, and it plays in the room the player's in
          self.camera = None;
          self.apply_camera();
-@@ -847,6 +953,18 @@ impl App {
+@@ -836,9 +1001,11 @@ impl App {
+         if let (true, Some(index)) = (pressed, self.menus.rebinding) {
+             self.menus.rebinding = None;
+             if code != KeyCode::Escape {
+-                if let Some((_, key)) = self.settings.keys.all_mut().into_iter().nth(index) {
+-                    *key = code;
+-                }
++                let keys = self.settings.keys.all_mut();
++                let also = keys.iter().enumerate().find(|(at, (_, key))| *at != index && **key == code).map(|(_, (name, _))| *name);
++                *keys[index].1 = code;
++                let name = keys[index].0;
++                self.bound(name, menus::key_name(code), also);
+                 self.apply_settings();
+             }
+             return;
+@@ -847,6 +1014,43 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
++        // the controller's menu from the keyboard: F2 opens it, arrows move and change, Enter picks, Q and E change tabs, Esc or F2 closes
++        if pressed && self.pad_panel.open && !self.menus.over_game() {
++            let button = match code {
++                KeyCode::ArrowUp => Some(gilrs::Button::DPadUp),
++                KeyCode::ArrowDown => Some(gilrs::Button::DPadDown),
++                KeyCode::ArrowLeft => Some(gilrs::Button::DPadLeft),
++                KeyCode::ArrowRight => Some(gilrs::Button::DPadRight),
++                // once a press: held down, Enter would answer the question it asks
++                _ if event.repeat => None,
++                KeyCode::Enter | KeyCode::Space => Some(gilrs::Button::South),
++                KeyCode::KeyQ | KeyCode::PageUp => Some(gilrs::Button::LeftTrigger),
++                KeyCode::KeyE | KeyCode::PageDown => Some(gilrs::Button::RightTrigger),
++                KeyCode::Escape | KeyCode::Backspace => Some(gilrs::Button::East),
++                KeyCode::F2 => Some(gilrs::Button::Start),
++                _ => None,
++            };
++            if let Some(button) = button {
++                self.panel_button(button);
++            }
++            return;
++        }
++        if pressed && !event.repeat && code == KeyCode::F2 && self.game.is_some() && !self.menus.over_game() && !self.settings.keys.binds(KeyCode::F2) {
++            self.open_panel();
++            return;
++        }
 +        // Sonic Generations: R restarts the stage, F6 starts and stops the speedrun timer (when no console button is on them)
 +        if pressed && !event.repeat && sonic::is_sonic(self.program_id()) && !self.menus.over_game() {
 +            if code == KeyCode::KeyR && !self.settings.keys.binds(KeyCode::KeyR) {
@@ -1313,13 +1667,16 @@ index 301e984..ed4ff96 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -858,9 +976,17 @@ impl App {
-                     self.paused = !self.paused;
-                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
+@@ -854,13 +1058,17 @@ impl App {
+                     self.keyboard.release();
+                     return;
                  }
--                KeyCode::F9 => self.set_layout(self.active.layout.next()),
-+                // F2 too, the key Sonic Generations' remaster plan uses
-+                KeyCode::F9 | KeyCode::F2 => self.set_layout(self.active.layout.next()),
+-                KeyCode::F1 => {
+-                    self.paused = !self.paused;
+-                    log::info!("{}", if self.paused { "paused" } else { "resumed" });
+-                }
++                KeyCode::F1 => self.toggle_pause(),
+                 KeyCode::F9 => self.set_layout(self.active.layout.next()),
                  KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                  KeyCode::F11 => self.toggle_fullscreen(),
 +                // Superstar Saga: the map's size over the top screen, Off to Large
@@ -1332,22 +1689,240 @@ index 301e984..ed4ff96 100644
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
                  _ => {}
-@@ -891,6 +1017,14 @@ impl App {
+@@ -880,34 +1088,257 @@ impl App {
+         }
+     }
+ 
++    /// opens the menu over the game
++    fn open_panel(&mut self) {
++        self.pad_panel.show();
++        if !self.panel_tabs().contains(&self.pad_panel.tab) {
++            self.pad_panel.tab = pad_panel::Tab::default();
++        }
++        self.panel_said = None;
++        self.keyboard.release();
++    }
++
++    /// a finger or the mouse in the menu: let go where it went down it picks what's there, dragged it moves the list
++    fn panel_touch(&mut self, position: (f32, f32), phase: TouchPhase) {
++        let points = self.gui.as_ref().map_or(1.0, |gui| gui.ctx.pixels_per_point());
++        match phase {
++            TouchPhase::Started => self.panel_finger = Some((position, position.1, false)),
++            TouchPhase::Moved => {
++                if let Some((start, from, dragged)) = &mut self.panel_finger {
++                    *dragged |= (position.0 - start.0).hypot(position.1 - start.1) > 12.0 * points;
++                    if *dragged && self.pad_panel.touch && self.pad_panel.confirm.is_none() {
++                        self.pad_panel.dragged.set(self.pad_panel.dragged.get() + (position.1 - *from) / points);
++                        *from = position.1;
++                    }
++                }
++            }
++            TouchPhase::Ended => {
++                if self.panel_finger.take().is_some_and(|(_, _, dragged)| !dragged) {
++                    self.tap_panel(position);
++                }
++            }
++            TouchPhase::Cancelled => self.panel_finger = None,
++        }
++    }
++
++    /// says in the controller's menu what a button's on now, and what else is on it
++    fn bound(&mut self, name: &str, on: String, also: Option<&str>) {
++        if self.pad_panel.open {
++            let also = also.map(|also| format!(". {also} is on it too")).unwrap_or_default();
++            self.panel_said = Some((format!("{name} is on {on} now{also}"), Instant::now()));
++        }
++    }
++
++    /// the mouse pointer goes away while a controller's used, and comes back once the mouse moves
++    fn show_cursor(&mut self, shown: bool) {
++        if self.cursor_hidden == shown {
++            self.cursor_hidden = !shown;
++            log::debug!("the mouse pointer is {}", if shown { "shown" } else { "hidden" });
++        }
++        if let Some(window) = &self.window {
++            window.set_cursor_visible(shown);
++        }
++    }
++
++    /// stops the game where it is, or lets it go on
++    fn toggle_pause(&mut self) {
++        self.paused = !self.paused;
++        log::info!("{}", if self.paused { "paused" } else { "resumed" });
++        if self.game.is_some() {
++            self.menus.toast = Some((if self.paused { "Paused" } else { "Not paused" }.to_owned(), Instant::now()));
++        }
++    }
++
++    /// a controller's button in the menu over the game (Esc): the d-pad moves to the next button there, A presses it,
++    /// B goes back. What was held stays out of the game till it's let go
++    fn menu_button(&mut self, button: gilrs::Button) {
++        use gilrs::Button;
++        self.menu_held = zakuro_core::services::hid::PadState::all();
++        let Some(gui) = &mut self.gui else { return };
++        match button {
++            Button::DPadUp => gui.press(egui::Key::ArrowUp),
++            Button::DPadDown => gui.press(egui::Key::ArrowDown),
++            Button::DPadLeft => gui.press(egui::Key::ArrowLeft),
++            Button::DPadRight => gui.press(egui::Key::ArrowRight),
++            Button::South => gui.press(egui::Key::Enter),
++            Button::East => self.menus.back(),
++            _ => {}
++        }
++    }
++
++    /// what of the controller's menu is at a point of the window
++    fn panel_tap(&self, (x, y): (f32, f32)) -> pad_panel::Tap {
++        let points = self.gui.as_ref().map_or(1.0, |gui| gui.ctx.pixels_per_point());
++        self.pad_panel.tap(egui::pos2(x / points, y / points))
++    }
++
++    /// a tap in the controller's menu: a row is picked, a tab opened, a question answered
++    fn tap_panel(&mut self, position: (f32, f32)) {
++        use gilrs::Button;
++        use pad_panel::Tap;
++        match self.panel_tap(position) {
++            Tap::Row(row) => {
++                self.pad_panel.row = row;
++                self.panel_button(Button::South);
++            }
++            Tap::Step(row, step) => {
++                self.pad_panel.row = row;
++                self.panel_button(if step > 0 { Button::DPadRight } else { Button::DPadLeft });
++            }
++            Tap::Tab(tab) => self.pad_panel.open_tab(tab),
++            Tap::Back => self.panel_button(Button::East),
++            Tap::Close | Tap::Outside => self.pad_panel.open = false,
++            Tap::Yes => self.panel_button(Button::South),
++            Tap::No => self.panel_button(Button::East),
++            Tap::More(step) => self.panel_button(if step > 0 { Button::DPadRight } else { Button::DPadLeft }),
++            Tap::Nothing => {}
++        }
++    }
++
++    /// a controller's button for its menu
++    fn panel_button(&mut self, button: gilrs::Button) {
++        let (rows, tabs) = (self.panel_rows(self.pad_panel.tab).len(), self.panel_tabs());
++        (self.menus.rebinding, self.menus.rebinding_pad) = (None, None);
++        if let Some(press) = self.pad_panel.button(button, rows, &tabs) {
++            self.panel_press(press);
++        }
++    }
++
++    /// up or down held (or the left stick pushed) while the controller's menu's open: more presses of it
++    fn panel_hold(&mut self) {
++        use gilrs::Button;
++        let over = self.menus.over_game();
++        if !self.pad_panel.open && !over {
++            self.pad_panel.hold(None, Instant::now());
++            return;
++        }
++        let dpad = [Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight].into_iter().find(|&button| self.gamepads.holding(button));
++        let stick = self.gamepads.apply(zakuro_core::services::hid::InputState::default());
++        let (x, y) = (stick.circle_x, stick.circle_y);
++        let pushed = if y.abs() > 0.6 && y.abs() >= x.abs() {
++            Some(if y > 0.0 { Button::DPadUp } else { Button::DPadDown })
++        } else if x.abs() > 0.6 {
++            Some(if x > 0.0 { Button::DPadRight } else { Button::DPadLeft })
++        } else {
++            None
++        };
++        let held = dpad.map(|button| (button, false)).or(pushed.map(|button| (button, true)));
++        if let Some(button) = self.pad_panel.hold(held, Instant::now()) {
++            if over {
++                self.menu_button(button);
++            } else {
++                self.panel_button(button);
++            }
++        }
++    }
++
++    /// is Superstar Saga running
++    fn is_mlss(&self) -> bool {
++        self.game.as_ref().and_then(|game| game.system.title.as_ref()).is_some_and(|title| mlss::is_mlss(&title.ncch.product_code))
++    }
++
+     /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
+     fn poll_gamepads(&mut self) {
+-        for button in self.gamepads.poll() {
+-            if let Some(index) = self.menus.rebinding_pad.take() {
+-                if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+-                    *bound = button;
++        // nothing waits for a key or a button once the menu that asked is gone
++        if !self.pad_panel.open && !self.menus.settings_open {
++            (self.menus.rebinding, self.menus.rebinding_pad) = (None, None);
++        }
++        self.panel_hold();
++        // the left stick held in half a second opens the menu, a click hides Superstar Saga's map
++        if let Some(down) = self.left_stick_down {
++            if !self.gamepads.holding(gilrs::Button::LeftThumb) {
++                self.left_stick_down = None;
++                if self.is_mlss() {
++                    self.map_hidden = !self.map_hidden;
++                    let shown = if self.map_hidden { "hidden" } else { self.settings.map_size.name() };
++                    self.menus.toast = Some((format!("Map: {shown}"), Instant::now()));
+                 }
++            } else if down.elapsed() >= pad_panel::HOLD {
++                self.left_stick_down = None;
++                self.open_panel();
++            }
++        }
++        let pressed = self.gamepads.poll();
++        let notices = self.gamepads.take_notices();
++        if self.settings.hide_cursor && self.focused && (!pressed.is_empty() || !notices.is_empty() || self.gamepads.busy()) {
++            self.show_cursor(false);
++        } else if !self.settings.hide_cursor && self.cursor_hidden {
++            self.show_cursor(true);
++        }
++        if let Some(notice) = notices.into_iter().next_back().filter(|_| self.settings.pad_notices) {
++            self.menus.toast = Some((notice, Instant::now()));
++        }
++        // the two buttons that pause, whichever comes last
++        let pause = gamepad::PAUSES.get(usize::from(self.settings.pad_pause)).copied().flatten();
++        let both = pause.is_some_and(|(first, second)| {
++            let down = |button: gilrs::Button| pressed.contains(&button) || self.gamepads.holding(button);
++            (pressed.contains(&first) && down(second)) || (pressed.contains(&second) && down(first))
++        });
++        let pauses = both && self.game.is_some() && !self.menus.over_game() && !self.pad_panel.open && self.menus.rebinding_pad.is_none();
++        if pauses {
++            self.toggle_pause();
++            // they stay out of the game till they're let go
++            self.menu_held = zakuro_core::services::hid::PadState::all();
++        }
++        for button in pressed {
++            if self.menus.over_game() && self.menus.rebinding_pad.is_none() && button != gilrs::Button::Mode {
++                self.menu_button(button);
++                continue;
++            }
++            if self.pad_panel.open && self.menus.rebinding_pad.is_none() && button != gilrs::Button::Mode {
++                self.pad_panel.touch = false;
++                self.panel_button(button);
++                continue;
++            }
++            if let Some(index) = self.menus.rebinding_pad.take() {
++                let buttons = self.settings.pad.all_mut();
++                let also = buttons.iter().enumerate().find(|(at, (_, bound))| *at != index && **bound == button).map(|(_, (name, _))| *name);
++                *buttons[index].1 = button;
++                let name = buttons[index].0;
++                self.bound(name, gamepad::button_name(button).to_owned(), also);
+                 self.apply_settings();
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-+            } else if button == gilrs::Button::LeftThumb
-+                && self.settings.pad.map().iter().all(|&(_, bound)| bound != gilrs::Button::LeftThumb)
-+                && self.game.as_ref().and_then(|game| game.system.title.as_ref()).is_some_and(|title| mlss::is_mlss(&title.ncch.product_code))
-+            {
-+                // Superstar Saga: the left stick's click hides the map and brings it back at the same size
-+                self.map_hidden = !self.map_hidden;
-+                let shown = if self.map_hidden { "hidden" } else { self.settings.map_size.name() };
-+                self.menus.toast = Some((format!("Map: {shown}"), Instant::now()));
++            } else if button == gilrs::Button::LeftThumb && self.game.is_some() && self.settings.pad.map().iter().all(|&(_, bound)| bound != gilrs::Button::LeftThumb) {
++                // a click or a hold, told apart when it's let go or held long enough
++                self.left_stick_down = Some(Instant::now());
              }
          }
      }
-@@ -904,10 +1038,29 @@ impl App {
+ 
+     /// is the pointer busy w/ something other than the game
+     fn pointer_taken(&self, consumed: bool) -> bool {
+-        consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
++        consumed || self.game.is_none() || self.menus.menu_open || self.pad_panel.open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
+     }
+ 
+     /// touches the bottom screen while the button is down over it
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -1380,7 +1955,16 @@ index 301e984..ed4ff96 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -1036,8 +1189,26 @@ impl App {
+@@ -984,6 +1415,8 @@ impl App {
+         self.apply_microphone();
+         self.keyboard.set_keys(self.settings.keys.clone());
+         self.gamepads.set_buttons(self.settings.pad.clone());
++        gamepad::set_style(self.settings.pad_style);
++        self.settings.style_messages(&mut self.menus);
+         self.apply_volume();
+         self.apply_layout();
+     }
+@@ -1036,8 +1469,26 @@ impl App {
          }
      }
  
@@ -1407,7 +1991,7 @@ index 301e984..ed4ff96 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1220,13 @@ impl App {
+@@ -1049,8 +1500,13 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -1422,7 +2006,7 @@ index 301e984..ed4ff96 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1242,12 @@ impl App {
+@@ -1066,7 +1522,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -1436,7 +2020,16 @@ index 301e984..ed4ff96 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1357,7 +1538,9 @@ impl App {
+@@ -1352,12 +1813,17 @@ impl App {
+ 
+         // a game waiting on its keyboard waits for the user, not running
+         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
+-        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
++        if self.pad_panel.open || self.menus.over_game() {
++            self.menu_held = zakuro_core::services::hid::PadState::all();
++        }
++        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !self.pad_panel.open && !typing;
+         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
          let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
          let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
@@ -1447,17 +2040,26 @@ index 301e984..ed4ff96 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1450,12 +1633,39 @@ impl App {
+@@ -1448,7 +1914,17 @@ impl App {
+             Some(replay) => replay.input(game.frame),
+             // with --focus-pad, a window in front of the game keeps the controller
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
-             None => self.gamepads.apply(self.keyboard.state()),
-         };
+-            None => self.gamepads.apply(self.keyboard.state()),
++            None => {
++                // what was held to close a menu stays out of the game till it's let go
++                let mut state = self.gamepads.apply(self.keyboard.state());
++                self.menu_held &= state.buttons;
++                state.buttons.remove(self.menu_held);
++                state
++            }
++        };
 +        let input = match game.system.title.as_ref().map(|title| title.program_id()) {
 +            id if sonic::is_sonic(id) => self.sonic.input(game.frame, input),
 +            _ => input,
-+        };
+         };
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
-             recorder.record(input);
+@@ -1456,6 +1932,29 @@ impl App {
          }
          game.system.set_input(input);
          let outcome = game.system.run_frame();
@@ -1487,7 +2089,320 @@ index 301e984..ed4ff96 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1700,12 +1910,38 @@ impl App {
+@@ -1664,6 +2163,304 @@ impl App {
+         Some(zakuro_core::cheats::path(self.data_dir.as_ref()?, program_id))
+     }
+ 
++    /// the cheats the menu lists, the player's, by their place in the game's list
++    fn panel_cheats(&self) -> Vec<usize> {
++        let Some(game) = &self.game else { return Vec::new() };
++        game.system.cheats.iter().enumerate().filter(|(_, cheat)| !cheat.builtin).map(|(index, _)| index).collect()
++    }
++
++    /// the menu's tabs, no Cheats without any
++    fn panel_tabs(&self) -> Vec<pad_panel::Tab> {
++        let cheats = !self.panel_cheats().is_empty();
++        pad_panel::Tab::ALL.into_iter().filter(|&tab| tab != pad_panel::Tab::Cheats || cheats).collect()
++    }
++
++    /// the rows of the open tab, or of the page open in it
++    fn panel_rows(&self, tab: pad_panel::Tab) -> Vec<pad_panel::Row> {
++        use pad_panel::{Act, Page, Row, Tab};
++        let on = |yes: bool| Some(if yes { "On" } else { "Off" }.to_owned());
++        let Some(game) = &self.game else { return Vec::new() };
++        match (tab, self.pad_panel.page().filter(|_| tab == self.pad_panel.tab)) {
++            (_, Some(Page::Settings(group))) => {
++                let mut rows: Vec<Row> = SETTING_GROUPS.get(usize::from(group)).map_or(&[][..], |group| group.2).iter().map(|&number| self.setting_row(number)).collect();
++                if usize::from(group) == CONTROLS {
++                    rows.insert(0, Row::opens("Keyboard", Page::Keys, "Which key does what."));
++                    rows.insert(1, Row::opens("Controller", Page::Pad, "Which button does what, and the two buttons that pause."));
++                }
++                rows
++            }
++            (_, Some(Page::Keys)) => {
++                let mut keys = self.settings.keys.clone();
++                let mut rows: Vec<Row> = keys
++                    .all_mut()
++                    .into_iter()
++                    .enumerate()
++                    .map(|(index, (name, key))| {
++                        let value = if self.menus.rebinding == Some(index) { "press a key...".to_owned() } else { menus::key_name(*key) };
++                        Row::new(name, Some(value), "Pick it, then press the key it should be on. Esc leaves it as it was.").does(Act::Key(index))
++                    })
++                    .collect();
++                rows.push(Row::new("Back to the usual keys", None, "Every key as it came.").does(Act::KeysUsual));
++                rows
++            }
++            (_, Some(Page::Pad)) => {
++                let style = self.settings.pad_style;
++                let kind = gamepad::STYLES.get(usize::from(style)).copied().unwrap_or(gamepad::STYLES[0]);
++                let mut rows = vec![
++                    Row::new(
++                        "Controller",
++                        Some(format!("{kind}{}", if self.settings.pad.has_style(style) { "" } else { " (changed)" })),
++                        "Puts A, B, X and Y where your controller has them and calls the buttons by its names. Nintendo keeps the 3DS's places, Xbox its letters, and on PlayStation the cross is A.",
++                    )
++                    .does(Act::PadStyle),
++                    Row::new("Pause", Some(gamepad::pause_name(self.settings.pad_pause)), "Press both together to pause the game and go on again, like F1 on the keyboard.").does(Act::PadPause),
++                ];
++                let mut pad = self.settings.pad.clone();
++                rows.extend(pad.all_mut().into_iter().enumerate().map(|(index, (name, button))| {
++                    let value = if self.menus.rebinding_pad == Some(index) { "press a button..." } else { gamepad::button_name(*button) };
++                    Row::new(name, Some(value.to_owned()), "Pick it, then press the controller's button it should be on. Esc on the keyboard leaves it as it was.").does(Act::Button(index))
++                }));
++                rows.push(Row::new("Back to the usual buttons", None, "Every button as it came.").does(Act::PadUsual));
++                rows
++            }
++            (Tab::Cheats, None) => {
++                let mut rows: Vec<Row> = self.panel_cheats().into_iter().map(|index| (index, &game.system.cheats[index])).map(|(index, cheat)| Row::new(cheat.name.clone(), on(cheat.enabled), cheat.notes.join(" ")).does(Act::FileCheat(index))).collect();
++                rows.push(Row::new("Turn all cheats off", None, "The game's numbers stay where the cheats left them.").does(Act::CheatsOff));
++                rows
++            }
++            (Tab::Settings, None) => SETTING_GROUPS.iter().enumerate().map(|(index, (title, note, _))| Row::opens(*title, Page::Settings(index as u8), *note)).collect(),
++            (Tab::SaveStates, None) => {
++                let mut rows = vec![Row::new("Save here", Some(format!("slot {}", self.menus.slot)), "Left and right pick the slot, A saves. It asks first when the slot's taken.").does(Act::SaveSlot)];
++                for slot in 1..=9u8 {
++                    let about = self.state_path(slot).and_then(|path| std::fs::metadata(path).ok()?.modified().ok()).map(ago);
++                    rows.push(Row::new(format!("Load slot {slot}"), Some(about.unwrap_or_else(|| "empty".to_owned())), "It asks first: what you've done since is lost unless you saved.").does(Act::LoadSlot(slot)));
++                }
++                rows
++            }
++            (Tab::Program, None) => vec![
++                Row::new("Pause", None, "Closes this menu and stops the game where it is. F1 or your pause buttons go on again.").does(Act::Pause),
++                Row::new("Full screen", None, "Same as F11.").does(Act::Fullscreen),
++                Row::new("Reset the game", None, "Starts the game over, for settings that wait for the next start. Save in the game first.").does(Act::Reset),
++                Row::new("Exit", None, "Closes the game and this program. Save in the game first.").does(Act::Exit),
++            ],
++        }
++    }
++
++    /// a setting's row, by its number (SETTING_GROUPS has them, change_setting changes them)
++    fn setting_row(&self, number: usize) -> pad_panel::Row {
++        use pad_panel::Row;
++        let on = |yes: bool| Some(if yes { "On" } else { "Off" }.to_owned());
++        let seconds = |tenths: u32| format!("{:.1} seconds", f64::from(tenths) / 10.0);
++        let now = &self.settings;
++        let row = match number {
++            0 => Row::new("Layout", Some(self.active.layout.name().to_owned()), "How the two screens are arranged. One screen (remaster) shows the top one alone with the bottom one's buttons over it. F9 changes it too."),
++            1 => Row::new("Top screen shape", Some(self.active.top_shape.name().to_owned()), "16:9 fills a wide screen."),
++            2 => Row::new("Widescreen", on(now.widescreen_3d), "The game's 3D drawn wider to fill a wide top screen instead of stretched."),
++            3 => Row::new("Map size", Some(now.map_size.name().to_owned()), "One screen: how big the map shows over the picture, or Off. F3 changes it too, and a click of the left stick hides it."),
++            4 => Row::new("Button size", Some(now.button_size.name().to_owned()), "One screen: how big SAVE, MENU, MOVES and the others are. Smaller ones cover less of the speech bubbles."),
++            5 => Row::new("Hide SAVE and MENU", on(now.hide_save_menu), "One screen: leaves these two off the picture. Turn it off again to use them."),
++            6 => Row::new("Buttons at the top right", on(now.buttons_top_right), "One screen: every button and the map together in the top right corner."),
++            7 => Row::new("Filter", Some(self.active.filter.name().to_owned()), "How the picture is scaled to the window: smooth, sharp, or the 3DS's own pixels as squares."),
++            8 => Row::new("Show FPS", on(now.show_fps), "How many pictures a second the game makes."),
++            9 => Row::new("Volume", Some(format!("{:.0}%", now.volume * 100.0)), "How loud the game is. Left and right change it by 5%."),
++            10 => Row::new("Controller messages", on(now.pad_notices), "Says on the screen which controller was connected or disconnected."),
++            11 => Row::new("How long they stay", Some(seconds(now.message_time)), "Left and right change it. A message shows at the top while you do. A long one stays a little longer."),
++            12 => Row::new("Size", Some(format!("{}%", now.message_size)), "The words and the box around them."),
++            13 => Row::new("Time between two", Some(if now.message_gap == 0 { "none".to_owned() } else { seconds(now.message_gap) }), "None: a new message takes the old one's place at once. With a time, the next one waits till the first had that long."),
++            _ => Row::new("Hide the mouse pointer", on(now.hide_cursor), "It goes away while you use a controller and comes back once the mouse moves."),
++        };
++        row.does(pad_panel::Act::Setting(number))
++    }
++
++    /// changes a setting, by its number: step is left or right, 0 is A, which goes up and round
++    fn change_setting(&mut self, number: usize, step: i32) {
++        fn next<T: Copy + PartialEq>(all: &[T], now: T, step: i32) -> T {
++            let at = all.iter().position(|&one| one == now).unwrap_or(0) as i32;
++            all[(at + if step == 0 { 1 } else { step }).rem_euclid(all.len() as i32) as usize]
++        }
++        let of = |all: &[u32], now: u32| {
++            let at = all.iter().position(|&one| one == settings::nearest(all, now)).unwrap_or(0);
++            all[if step == 0 { (at + 1) % all.len() } else { (at as i32 + step).clamp(0, all.len() as i32 - 1) as usize }]
++        };
++        // for the running game alone when it has its own
++        let key = self.program_id().map(settings::game_key);
++        match number {
++            0 => return self.set_layout(next(&Screens::ALL, self.active.layout, step)),
++            1 => {
++                let shape = next(&settings::TopShape::ALL, self.active.top_shape, step);
++                match key.and_then(|key| self.settings.per_game.get_mut(&key)).filter(|own| own.top_shape.is_some()) {
++                    Some(own) => own.top_shape = Some(shape),
++                    None => self.settings.top_shape = shape,
++                }
++            }
++            2 => self.settings.widescreen_3d = !self.settings.widescreen_3d,
++            3 => {
++                self.settings.map_size = next(&settings::MapSize::ALL, self.settings.map_size, step);
++                self.map_hidden = false;
++            }
++            4 => self.settings.button_size = next(&settings::ButtonSize::ALL, self.settings.button_size, step),
++            5 => self.settings.hide_save_menu = !self.settings.hide_save_menu,
++            6 => self.settings.buttons_top_right = !self.settings.buttons_top_right,
++            7 => {
++                let filter = next(&settings::Filter::ALL, self.active.filter, step);
++                match key.and_then(|key| self.settings.per_game.get_mut(&key)).filter(|own| own.filter.is_some()) {
++                    Some(own) => own.filter = Some(filter),
++                    None => self.settings.filter = filter,
++                }
++            }
++            8 => self.settings.show_fps = !self.settings.show_fps,
++            9 => {
++                let now = (self.settings.volume * 20.0).round() as i32;
++                let volume = if step == 0 { (now + 1) % 21 } else { (now + step.signum()).clamp(0, 20) };
++                self.settings.volume = volume as f32 / 20.0;
++            }
++            10 => self.settings.pad_notices = !self.settings.pad_notices,
++            11 => {
++                self.settings.message_time = of(&settings::MESSAGE_TIME, self.settings.message_time);
++                self.menus.toast = Some((format!("Messages stay {:.1} seconds", f64::from(self.settings.message_time) / 10.0), Instant::now()));
++            }
++            12 => {
++                self.settings.message_size = of(&settings::MESSAGE_SIZE, self.settings.message_size);
++                self.menus.toast = Some((format!("Messages are this big: {}%", self.settings.message_size), Instant::now()));
++            }
++            13 => self.settings.message_gap = of(&settings::MESSAGE_GAP, self.settings.message_gap),
++            _ => self.settings.hide_cursor = !self.settings.hide_cursor,
++        }
++        self.apply_settings();
++    }
++
++    /// does what the menu was asked: what can't be taken back is asked about first
++    fn panel_press(&mut self, press: pad_panel::Press) {
++        use pad_panel::{Act, Confirm, Press};
++        let (tab, row, step) = match press {
++            Press::Close => return,
++            Press::Confirmed(act, _) => return self.panel_act(act, 0),
++            Press::Pick(tab, row) => (tab, row, 0),
++            Press::Change(tab, row, step) => (tab, row, step),
++        };
++        let Some(row) = self.panel_rows(tab).into_iter().nth(row) else { return };
++        let there = |path: Option<PathBuf>| path.is_some_and(|path| path.is_file());
++        let question = match row.act {
++            _ if step != 0 => None,
++            Act::Reset => Some("Start the game over? What you've done since your last save is lost.".to_owned()),
++            Act::Exit => Some("Close the game and the program? What you've done since your last save is lost.".to_owned()),
++            Act::SaveSlot if there(self.state_path(self.menus.slot)) => Some(format!("Save over slot {}?", self.menus.slot)),
++            Act::LoadSlot(slot) if there(self.state_path(slot)) => Some(format!("Load slot {slot}? What you've done since is lost.")),
++            _ => None,
++        };
++        if let Some(question) = question {
++            self.pad_panel.confirm = Some(Confirm { act: row.act, question, count: 1, most: 0 });
++            return;
++        }
++        if let (Act::Open(page), 0) = (row.act, step) {
++            self.pad_panel.enter(page, row.label);
++            self.panel_said = None;
++            return;
++        }
++        self.panel_act(row.act, step);
++    }
++
++    /// does it, w/o asking (it's been asked, or needs no asking)
++    fn panel_act(&mut self, act: pad_panel::Act, step: i32) {
++        use pad_panel::Act;
++        let mut said = None;
++        match act {
++            Act::Setting(number) => {
++                self.change_setting(number, step);
++                // how messages look is best seen on one
++                if !matches!(number, 11 | 12) {
++                    said = self.menus.toast.take().map(|toast| toast.0);
++                }
++            }
++            Act::FileCheat(index) => {
++                let Some(cheat) = self.game.as_mut().and_then(|game| game.system.cheats.get_mut(index)) else { return };
++                cheat.enabled = !cheat.enabled;
++                said = Some(format!("{} {}", cheat.name, if cheat.enabled { "on" } else { "off" }));
++                self.save_cheats();
++            }
++            Act::CheatsOff if step == 0 => {
++                let cheats = self.panel_cheats();
++                if let Some(game) = &mut self.game {
++                    cheats.iter().for_each(|&index| game.system.cheats[index].enabled = false);
++                }
++                self.save_cheats();
++                said = Some("All cheats off".to_owned());
++            }
++            Act::PadStyle | Act::PadPause => {
++                let next = |at: u8, count: usize| (i32::from(at) + if step == 0 { 1 } else { step }).rem_euclid(count as i32) as u8;
++                if act == Act::PadStyle {
++                    let style = next(self.settings.pad_style, gamepad::STYLES.len());
++                    self.settings.pad_style = style;
++                    self.settings.pad.set_style(style);
++                } else {
++                    self.settings.pad_pause = next(self.settings.pad_pause, gamepad::PAUSES.len());
++                }
++                self.apply_settings();
++            }
++            Act::Key(index) if step == 0 => self.menus.rebinding = Some(index),
++            Act::Button(index) if step == 0 => self.menus.rebinding_pad = Some(index),
++            Act::KeysUsual if step == 0 => {
++                self.settings.keys = Default::default();
++                self.apply_settings();
++                said = Some("The usual keys are back".to_owned());
++            }
++            Act::PadUsual if step == 0 => {
++                self.settings.pad = Default::default();
++                (self.settings.pad_style, self.settings.pad_pause) = (0, 0);
++                self.apply_settings();
++                said = Some("The usual buttons are back".to_owned());
++            }
++            // says so itself, or why it couldn't
++            Act::SaveSlot if step == 0 => {
++                self.save_state();
++                said = self.menus.toast.take().map(|toast| toast.0);
++            }
++            Act::SaveSlot => self.menus.slot = ((self.menus.slot as i32 - 1 + step).rem_euclid(9) + 1) as u8,
++            Act::LoadSlot(slot) if step == 0 => {
++                if self.state_path(slot).is_some_and(|path| path.is_file()) {
++                    self.menus.slot = slot;
++                    self.load_state();
++                    self.pad_panel.open = false;
++                } else {
++                    said = Some(format!("Slot {slot} is empty"));
++                }
++            }
++            Act::Pause if step == 0 => {
++                self.pad_panel.open = false;
++                if !self.paused {
++                    self.toggle_pause();
++                }
++            }
++            Act::Fullscreen if step == 0 => self.toggle_fullscreen(),
++            Act::Reset if step == 0 => {
++                self.pad_panel.open = false;
++                if let Some(Err(error)) = self.game.as_ref().map(|game| game.path.clone()).map(|path| self.play(&path)) {
++                    self.menus.message = Some(error);
++                }
++            }
++            Act::Exit if step == 0 => self.stop = true,
++            _ => {}
++        }
++        if let Some(text) = said {
++            log::info!("menu: {text}");
++            // said in the menu while it's open, over the game once it's closed
++            if self.pad_panel.open {
++                self.panel_said = Some((text, Instant::now()));
++            } else {
++                self.menus.toast = Some((text, Instant::now()));
++            }
++        }
++    }
++
++    /// what the menu shows now
++    fn panel_shown(&self) -> Option<pad_panel::Shown> {
++        let game = self.game.as_ref().filter(|_| self.pad_panel.open)?;
++        // the game's own name, w/o the publisher's line
++        let title = Some(if self.is_mlss() { "Superstar Saga + Bowser's Minions".to_owned() } else { game.name.clone() });
++        let said = self.panel_said.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(text, _)| text.clone());
++        Some(pad_panel::Shown { rows: self.panel_rows(self.pad_panel.tab), place: "paused while this is open".to_owned(), said, tabs: self.panel_tabs(), title })
++    }
++
+     /// writes the running game's cheats to their file
+     fn save_cheats(&mut self) {
+         let (Some(path), Some(game)) = (self.cheats_path(), &self.game) else { return };
+@@ -1683,6 +2480,7 @@ impl App {
+             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+             .map(ago);
+         let program_id = self.program_id();
++        let panel = self.panel_shown();
+         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+         let show_fps = self.settings.show_fps;
+         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
+@@ -1700,12 +2498,39 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -1508,6 +2423,7 @@ index 301e984..ed4ff96 100644
 +        self.mlss_hud.hide_save_menu = self.settings.hide_save_menu;
 +        self.mlss_hud.top_right = self.settings.buttons_top_right;
 +        let mlss_hud = &mut self.mlss_hud;
++        let pad_panel = &self.pad_panel;
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
@@ -1527,6 +2443,16 @@ index 301e984..ed4ff96 100644
                      actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
                      if let Some(text) = &corner {
                          menus::corner(ui.ctx(), text);
+@@ -1725,6 +2550,9 @@ impl App {
+             if let Some(request) = &keyboard {
+                 actions.extend(menus.keyboard(ui.ctx(), request));
+             }
++            if let Some(shown) = &panel {
++                pad_panel.draw(ui.ctx(), shown);
++            }
+             actions.extend(menus.compiler_offer(ui.ctx()));
+             menus.message(ui.ctx());
+         });
 diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
 index 8a5163d..8bd1675 100644
 --- a/crates/zakuro/src/main.rs
@@ -1540,10 +2466,250 @@ index 8a5163d..8bd1675 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..9c11e31 100644
+index d3478f8..40af19c 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -730,6 +730,8 @@ impl Menus {
+@@ -84,6 +84,13 @@ pub struct Menus {
+     pub message: Option<String>,
+     /// something to tell the user for a moment, over the game, and since when
+     pub toast: Option<(String, std::time::Instant)>,
++    /// the message shown now, and since when, and those waiting for their turn
++    showing: Option<(String, std::time::Instant)>,
++    waiting: std::collections::VecDeque<String>,
++    /// how messages show, the player's settings: how long, how big (1 is usual), and the wait b4 the next one
++    pub message_time: std::time::Duration,
++    pub message_size: f32,
++    pub message_gap: std::time::Duration,
+     /// the slot states get saved to and loaded from, 1 to 9
+     pub slot: u8,
+     /// the multiplayer window, and the password typed in it
+@@ -199,6 +206,21 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
+ }
+ 
+ impl Menus {
++    /// a controller's B: closes what's on top, the settings b4 the menu they were opened from
++    pub fn back(&mut self) {
++        if self.message.take().is_some() {
++        } else if self.cheats_open {
++            self.cheats_open = false;
++        } else if self.multiplayer_open {
++            self.multiplayer_open = false;
++        } else if self.game_settings.take().is_some() {
++        } else if self.settings_open {
++            self.settings_open = false;
++        } else {
++            self.menu_open = false;
++        }
++    }
++
+     /// is something open that stops the game while it is
+     pub fn over_game(&self) -> bool {
+         self.menu_open || self.settings_open || self.game_settings.is_some()
+@@ -385,6 +407,33 @@ impl Menus {
+ 
+     /// what goes over a running game, the menu when it's open and the frame rate when asked for
+     #[allow(clippy::too_many_arguments)]
++    /// takes in a new message and picks the one to show: the next waits till the one shown had its time to itself,
++    /// w/o a wait set the newest takes its place at once
++    fn next_message(&mut self, now: std::time::Instant) {
++        if let Some((text, _)) = self.toast.take() {
++            // the same words again only start their time over
++            if let Some((_, since)) = self.showing.as_mut().filter(|(shown, since)| *shown == text && now.duration_since(*since) < self.message_time) {
++                *since = now;
++            } else if self.waiting.back() != Some(&text) {
++                self.waiting.push_back(text);
++            }
++            if self.message_gap.is_zero() {
++                self.waiting.drain(..self.waiting.len().saturating_sub(1));
++            }
++            // a pile of them would go on long after what they're about
++            while self.waiting.len() > 6 {
++                self.waiting.pop_front();
++            }
++        }
++        if self.showing.as_ref().is_none_or(|(_, since)| now.duration_since(*since) >= self.message_gap) {
++            if let Some(text) = self.waiting.pop_front() {
++                self.showing = Some((text, now));
++            } else if self.showing.as_ref().is_some_and(|(text, since)| now.duration_since(*since) >= self.message_time + std::time::Duration::from_millis(60 * text.chars().count().saturating_sub(40) as u64)) {
++                self.showing = None;
++            }
++        }
++    }
++
+     pub fn game(
+         &mut self,
+         ui: &mut egui::Ui,
+@@ -399,20 +448,21 @@ impl Menus {
+     ) -> Vec<Action> {
+         let mut actions = Vec::new();
+         let ctx = ui.ctx().clone();
+-        if let Some((text, since)) = &self.toast {
+-            if since.elapsed() < std::time::Duration::from_millis(2500) {
++        self.next_message(std::time::Instant::now());
++        if let Some((text, since)) = &self.showing {
++            // a long one stays longer, to be read
++            let stays = self.message_time + std::time::Duration::from_millis(60 * text.chars().count().saturating_sub(40) as u64);
++            if since.elapsed() < stays {
++                let size = self.message_size;
+                 egui::Area::new(egui::Id::new("toast"))
+                     .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+                     .interactable(false)
+                     .show(&ctx, |ui| {
+-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+-                            ui.label(text);
+-                        });
++                        ui.style_mut().text_styles.values_mut().for_each(|font| font.size *= size);
++                        one_line(ui, text)
+                     });
+-                ctx.request_repaint();
+-            } else {
+-                self.toast = None;
+             }
++            ctx.request_repaint();
+         }
+         if fast {
+             egui::Area::new(egui::Id::new("fast forward"))
+@@ -436,6 +486,8 @@ impl Menus {
+             return actions;
+         }
+         egui::Window::new("Paused")
++            .vscroll(cfg!(target_os = "android"))
++            .max_height(ctx.content_rect().height() - 60.0)
+             .collapsible(false)
+             .resizable(false)
+             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+@@ -444,61 +496,76 @@ impl Menus {
+                 ui.label(RichText::new(if recompiled { "running its recompiled code" } else { "interpreted" }).weak());
+                 ui.add_space(6.0);
+                 let wide = |ui: &mut egui::Ui, text: &str| ui.add_sized([200.0, 28.0], egui::Button::new(text)).clicked();
+-                if wide(ui, "Resume") {
+-                    actions.push(Action::Resume);
+-                }
+-                if wide(ui, "Reset") {
+-                    actions.push(Action::Reset);
+-                }
+-                if wide(ui, "Fullscreen") {
+-                    actions.push(Action::Fullscreen);
+-                }
+-                ui.add_space(4.0);
+-                ui.horizontal(|ui| {
+-                    ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
+-                    ui.label(RichText::new(saved.unwrap_or("empty")).weak());
+-                });
+-                ui.horizontal(|ui| {
+-                    if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing.").clicked() {
+-                        actions.push(Action::SaveState);
+-                    }
+-                    if ui
+-                        .add_enabled(saved.is_some(), egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
+-                        .on_hover_text("F8 loads this slot while playing.")
+-                        .clicked()
+-                    {
+-                        actions.push(Action::LoadState);
+-                    }
++                // side by side where there's room, one under the other on a narrow window or a phone
++                let beside = ctx.content_rect().width() >= 460.0 && !cfg!(target_os = "android");
++                let layout = if beside { egui::Layout::left_to_right(egui::Align::TOP) } else { egui::Layout::top_down(egui::Align::Center) };
++                ui.with_layout(layout, |ui| {
++                    ui.vertical(|ui| {
++                        if wide(ui, "Resume") {
++                            actions.push(Action::Resume);
++                        }
++                        if wide(ui, "Reset the game") {
++                            actions.push(Action::Reset);
++                        }
++                        if !cfg!(target_os = "android") && wide(ui, "Fullscreen") {
++                            actions.push(Action::Fullscreen);
++                        }
++                        ui.add_space(4.0);
++                        ui.horizontal(|ui| {
++                            // buttons, a box to type in keeps a controller's presses to itself
++                            if ui.button("◀").clicked() {
++                                self.slot = if self.slot <= 1 { 9 } else { self.slot - 1 };
++                            }
++                            ui.label(format!("Slot {}", self.slot));
++                            if ui.button("▶").clicked() {
++                                self.slot = if self.slot >= 9 { 1 } else { self.slot + 1 };
++                            }
++                            ui.label(RichText::new(saved.unwrap_or("empty")).weak());
++                        });
++                        ui.horizontal(|ui| {
++                            if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing.").clicked() {
++                                actions.push(Action::SaveState);
++                            }
++                            if ui
++                                .add_enabled(saved.is_some(), egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
++                                .on_hover_text("F8 loads this slot while playing.")
++                                .clicked()
++                            {
++                                actions.push(Action::LoadState);
++                            }
++                        });
++                    });
++                    ui.vertical(|ui| {
++                        if wide(ui, "Settings") {
++                            self.settings_open = true;
++                        }
++                        if let Some(program_id) = program_id.filter(|_| wide(ui, "Settings for this game")) {
++                            self.game_settings = Some((program_id, name.to_owned()));
++                        }
++                        if wide(ui, "Cheats") {
++                            self.cheats_open = true;
++                        }
++                        if wide(ui, "Multiplayer") {
++                            self.multiplayer_open = true;
++                        }
++                        if ui
++                            .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
++                            .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
++                            .clicked()
++                        {
++                            actions.push(Action::ChooseCameraPicture);
++                        }
++                        if wide(ui, "Copy info for a report") {
++                            actions.push(Action::CopyReport);
++                        }
++                        if wide(ui, "Back to the library") {
++                            actions.push(Action::Library);
++                        }
++                        if wide(ui, "Quit") {
++                            actions.push(Action::Quit);
++                        }
++                    });
+                 });
+-                ui.add_space(4.0);
+-                if wide(ui, "Settings") {
+-                    self.settings_open = true;
+-                }
+-                if let Some(program_id) = program_id.filter(|_| wide(ui, "Settings for this game")) {
+-                    self.game_settings = Some((program_id, name.to_owned()));
+-                }
+-                if wide(ui, "Cheats") {
+-                    self.cheats_open = true;
+-                }
+-                if wide(ui, "Multiplayer") {
+-                    self.multiplayer_open = true;
+-                }
+-                if ui
+-                    .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
+-                    .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
+-                    .clicked()
+-                {
+-                    actions.push(Action::ChooseCameraPicture);
+-                }
+-                if wide(ui, "Copy info for a report") {
+-                    actions.push(Action::CopyReport);
+-                }
+-                if wide(ui, "Back to the library") {
+-                    actions.push(Action::Library);
+-                }
+-                if wide(ui, "Quit") {
+-                    actions.push(Action::Quit);
+-                }
+                 for job in jobs.iter().filter(|job| !job.stage().finished()) {
+                     ui.separator();
+                     ui.label(&job.name);
+@@ -730,6 +797,8 @@ impl Menus {
                  filter(ui, &mut settings.filter);
                  integer_scale(ui, &mut settings.integer_scale);
                  top_shape(ui, &mut settings.top_shape);
@@ -1552,7 +2718,7 @@ index d3478f8..9c11e31 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -781,6 +783,28 @@ impl Menus {
+@@ -781,6 +850,28 @@ impl Menus {
                  ui.separator();
                  ui.heading("Interface");
                  ui.checkbox(&mut settings.show_fps, "Show the frame rate");
@@ -1581,7 +2747,19 @@ index d3478f8..9c11e31 100644
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
-@@ -1086,7 +1110,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+@@ -844,8 +935,10 @@ impl Menus {
+                     self.rebinding_pad = None;
+                 }
+             });
++        // the F2 menu waits for keys too, w/ this one closed
++        let closed = self.settings_open && !open;
+         self.settings_open = open;
+-        if !open {
++        if closed {
+             self.rebinding = None;
+             self.rebinding_pad = None;
+         }
+@@ -1086,7 +1179,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
              }
          })
          .response
@@ -1590,6 +2768,22 @@ index d3478f8..9c11e31 100644
  }
  
  fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
+@@ -1147,6 +1240,15 @@ fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -
+     idle
+ }
+ 
++/// a message over the game in a box as wide as its words, wrapped only where the window ends. an area left to itself
++/// keeps the width of what it said b4, so a long message after a short one stood in a narrow column
++fn one_line(ui: &mut egui::Ui, text: &str) -> egui::Rect {
++    let most = (ui.ctx().content_rect().width() - 48.0).max(120.0);
++    let frame = egui::Frame::popup(ui.style());
++    let galley = ui.painter().layout(text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color(), most);
++    frame.show(ui, |ui| ui.add(egui::Label::new(galley).extend())).response.rect
++}
++
+ /// a recompile's progress bar w/ where it is
+ fn progress(ui: &mut egui::Ui, job: &Job) {
+     let stage = job.stage();
 diff --git a/crates/zakuro/src/mlss.rs b/crates/zakuro/src/mlss.rs
 new file mode 100644
 index 0000000..18a5d50
@@ -2329,6 +3523,554 @@ index 0000000..18a5d50
 +        assert!(hud.hide_save_menu, "the setting outlasts a reset");
 +    }
 +}
+diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
+new file mode 100644
+index 0000000..37bbced
+--- /dev/null
++++ b/crates/zakuro/src/pad_panel.rs
+@@ -0,0 +1,542 @@
++//! the menu over the game, F2 or the left stick's click held half a second opens it: the settings in groups, the game's
++//! cheats, save states and the program itself. Made for a controller, a keyboard, a mouse or a finger:
++//! LB and RB (Q and E) go from one tab to the other, the d-pad or the stick moves, A picks, B goes back
++
++use std::time::Duration;
++
++use gilrs::Button;
++
++/// how long the left stick is held in to open it, a click does what it always did
++pub const HOLD: Duration = Duration::from_millis(500);
++
++/// the menu's tabs, LB and RB go round them
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum Tab {
++    #[default]
++    Settings,
++    /// only there for a game w/ a cheat file
++    Cheats,
++    SaveStates,
++    /// restart, reset and exit
++    Program,
++}
++
++impl Tab {
++    pub const ALL: [Tab; 4] = [Tab::Settings, Tab::Cheats, Tab::SaveStates, Tab::Program];
++
++    pub fn name(self) -> &'static str {
++        match self {
++            Tab::Settings => "Settings",
++            Tab::Cheats => "Cheats",
++            Tab::SaveStates => "Save states",
++            Tab::Program => "Program",
++        }
++    }
++}
++
++/// a page inside a tab, opened from a row and left w/ B
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Page {
++    /// one of the Settings tab's groups
++    Settings(u8),
++    /// the keyboard's keys, and the controller's buttons
++    Keys,
++    Pad,
++}
++
++/// what a row does when it's picked
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum Act {
++    /// nothing, it's there to read
++    #[default]
++    Read,
++    Open(Page),
++    /// one of the game's cheat file, and all of them off
++    FileCheat(usize),
++    CheatsOff,
++    /// a setting, by its number in App::setting_row
++    Setting(usize),
++    /// a key or a controller's button waits for the next one pressed, by its place in the settings
++    Key(usize),
++    Button(usize),
++    KeysUsual,
++    PadUsual,
++    /// the kind of controller, and the two buttons that pause
++    PadStyle,
++    PadPause,
++    SaveSlot,
++    LoadSlot(u8),
++    Pause,
++    Fullscreen,
++    Reset,
++    Exit,
++}
++
++/// what a finger can tap in the menu
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Tap {
++    Row(usize),
++    /// a row's value, down or up
++    Step(usize, i32),
++    Tab(Tab),
++    /// to the page this one was opened from, or out of the menu
++    Back,
++    Close,
++    /// the question's answers, and its count
++    Yes,
++    No,
++    More(i32),
++    /// anywhere else in it
++    Nothing,
++    /// next to it
++    Outside,
++}
++
++/// a question before something's done that can't be taken back, or that's given: A does it, B doesn't
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Confirm {
++    pub act: Act,
++    pub question: String,
++    /// how many, changed w/ left and right, and the most; 0 when it isn't a thing to count
++    pub count: u32,
++    pub most: u32,
++}
++
++/// one line of a tab: what it is, its value when it has one (d-pad left and right change it), and a note shown when it's picked
++#[derive(Debug, Clone, Default)]
++pub struct Row {
++    pub label: String,
++    pub value: Option<String>,
++    pub note: String,
++    pub act: Act,
++}
++
++impl Row {
++    pub fn new(label: impl Into<String>, value: Option<String>, note: impl Into<String>) -> Row {
++        Row { label: label.into(), value, note: note.into(), act: Act::Read }
++    }
++
++    pub fn does(self, act: Act) -> Row {
++        Row { act, ..self }
++    }
++
++    /// a row that opens a page
++    pub fn opens(label: impl Into<String>, page: Page, note: impl Into<String>) -> Row {
++        Row::new(label, None, note).does(Act::Open(page))
++    }
++
++    /// does left or right change it (else they do nothing on it, and no arrows are drawn)
++    fn changes(&self) -> bool {
++        self.value.is_some()
++            && matches!(
++                self.act,
++                Act::FileCheat(_) | Act::Setting(_) | Act::PadStyle | Act::PadPause | Act::SaveSlot
++            )
++    }
++}
++
++/// what a press asks of the app: A on a row, or d-pad left or right on it
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Press {
++    Pick(Tab, usize),
++    Change(Tab, usize, i32),
++    /// the question was answered yes, for this many
++    Confirmed(Act, u32),
++    Close,
++}
++
++#[derive(Debug, Default)]
++pub struct PadPanel {
++    pub open: bool,
++    pub tab: Tab,
++    pub row: usize,
++    /// the pages opened in this tab, each w/ its name and the row to go back to
++    pub pages: Vec<(Page, String, usize)>,
++    pub confirm: Option<Confirm>,
++    /// is it fingers using it, which get bigger rows and things to tap instead of buttons' names
++    pub touch: bool,
++    /// how far a finger dragged the list since it was drawn last
++    pub dragged: std::cell::Cell<f32>,
++    /// the direction held down, when it was first, and when it next counts as another press
++    held: Option<(Button, std::time::Instant)>,
++    /// where everything was drawn last, for fingers
++    spots: std::cell::RefCell<Vec<(egui::Rect, Tap)>>,
++}
++
++/// what the menu shows, taken from the app each frame: each tab's rows, and where the game is
++pub struct Shown {
++    pub rows: Vec<Row>,
++    pub place: String,
++    /// a word on what just happened, under the rows
++    pub said: Option<String>,
++    pub tabs: Vec<Tab>,
++    /// the game's name in the title, drawn on paper like the game's own menus
++    pub title: Option<String>,
++}
++
++impl PadPanel {
++    pub fn show(&mut self) {
++        self.open = true;
++        self.row = 0;
++        self.pages.clear();
++        self.confirm = None;
++    }
++
++    /// how high a row is
++    fn row_height(&self) -> f32 {
++        if self.touch { 34.0 } else { 24.0 }
++    }
++
++    /// what's at a point, as drawn last, a question's answers before what's behind it
++    pub fn tap(&self, at: egui::Pos2) -> Tap {
++        self.spots.borrow().iter().rev().find(|(rect, _)| rect.contains(at)).map_or(Tap::Outside, |(_, tap)| *tap)
++    }
++
++    /// a tab tapped
++    pub fn open_tab(&mut self, tab: Tab) {
++        self.turn(tab);
++    }
++
++    /// the page open in the tab, none on its first one
++    pub fn page(&self) -> Option<Page> {
++        self.pages.last().map(|(page, _, _)| *page)
++    }
++
++    pub fn enter(&mut self, page: Page, name: String) {
++        self.pages.push((page, name, self.row));
++        self.row = 0;
++    }
++
++    fn turn(&mut self, tab: Tab) {
++        self.tab = tab;
++        self.row = 0;
++        self.pages.clear();
++    }
++
++    /// a button pressed while it's open, rows is how many rows the open tab (or its open page) has
++    pub fn button(&mut self, button: Button, rows: usize, all: &[Tab]) -> Option<Press> {
++        // a question's answered first
++        if let Some(confirm) = &mut self.confirm {
++            match button {
++                Button::South => {
++                    let press = Press::Confirmed(confirm.act, confirm.count.max(1));
++                    self.confirm = None;
++                    return Some(press);
++                }
++                Button::East | Button::West | Button::Start => self.confirm = None,
++                Button::DPadLeft | Button::DPadDown if confirm.most > 1 => confirm.count = if confirm.count <= 1 { confirm.most } else { confirm.count - 1 },
++                Button::DPadRight | Button::DPadUp if confirm.most > 1 => confirm.count = confirm.count % confirm.most + 1,
++                _ => {}
++            }
++            return None;
++        }
++        // a page can have fewer rows than it did (a save state gone)
++        if rows > 0 && self.row >= rows {
++            self.row = rows - 1;
++        }
++        let tabs = all.len().max(1);
++        let at = all.iter().position(|&tab| tab == self.tab).unwrap_or(0);
++        match button {
++            Button::RightTrigger => self.turn(all.get((at + 1) % tabs).copied().unwrap_or_default()),
++            Button::LeftTrigger => self.turn(all.get((at + tabs - 1) % tabs).copied().unwrap_or_default()),
++            Button::DPadUp if rows > 0 => self.row = (self.row + rows - 1) % rows,
++            Button::DPadDown if rows > 0 => self.row = (self.row + 1) % rows,
++            Button::DPadLeft if self.row < rows => return Some(Press::Change(self.tab, self.row, -1)),
++            Button::DPadRight if self.row < rows => return Some(Press::Change(self.tab, self.row, 1)),
++            Button::South if self.row < rows => return Some(Press::Pick(self.tab, self.row)),
++            Button::East | Button::West if !self.pages.is_empty() => {
++                if let Some((_, _, row)) = self.pages.pop() {
++                    self.row = row;
++                }
++            }
++            Button::East | Button::West | Button::Start => {
++                self.open = false;
++                return Some(Press::Close);
++            }
++            _ => {}
++        }
++        None
++    }
++
++    /// up or down held: another press every so often after a moment, so a long list is quick to go through; the left
++    /// stick counts as them too. Called each frame w/ the direction held: the d-pad's (its first press comes from the
++    /// controller itself) or the stick's
++    pub fn hold(&mut self, held: Option<(Button, bool)>, now: std::time::Instant) -> Option<Button> {
++        const FIRST: std::time::Duration = std::time::Duration::from_millis(380);
++        const NEXT: std::time::Duration = std::time::Duration::from_millis(75);
++        let Some((button, stick)) = held else {
++            self.held = None;
++            return None;
++        };
++        match &mut self.held {
++            Some((before, next)) if *before == button => {
++                // left and right change a value: only one at a time
++                (now >= *next && matches!(button, Button::DPadUp | Button::DPadDown)).then(|| {
++                    *next = now + NEXT;
++                    button
++                })
++            }
++            _ => {
++                self.held = Some((button, now + FIRST));
++                stick.then_some(button)
++            }
++        }
++    }
++
++    /// draws it over the game, in the middle
++    pub fn draw(&self, ctx: &egui::Context, shown: &Shown) {
++        use egui::{Align, Color32, Layout, RichText, Vec2};
++        let mut spots = self.spots.borrow_mut();
++        spots.clear();
++        if !self.open {
++            return;
++        }
++        let paper = shown.title.is_some();
++        // a menu w/ a title gets paper and ink like its own menus: cream paper, brown ink, red for what's picked
++        let accent = if paper { Color32::from_rgb(200, 40, 30) } else { Color32::from_rgb(255, 200, 60) };
++        let ink = Color32::from_rgb(70, 45, 25);
++        let (soft, stripe, note_back) = if paper {
++            (Color32::from_rgb(135, 105, 75), Color32::from_rgb(255, 214, 130), Color32::from_rgb(236, 219, 174))
++        } else {
++            (Color32::from_gray(160), Color32::from_gray(70), Color32::from_gray(40))
++        };
++        let screen = ctx.content_rect();
++        // the same size on every page, so nothing jumps about; smaller on a small window
++        let (touch, tall) = (self.touch, self.row_height());
++        let beside = if touch { 48.0 } else { 60.0 };
++        let wide = (screen.width() - beside).clamp(if touch { 240.0 } else { 320.0 }, 620.0);
++        // a phone on its side has little height, the note gives some up
++        let note = if touch && screen.height() < 500.0 { 36.0 } else { 66.0 };
++        let list = if touch { (screen.height() - 224.0 - note).clamp(70.0, 480.0) } else { (screen.height() - 300.0).clamp(120.0, 330.0) };
++        let mut inside = Vec::new();
++        let panel = egui::Area::new(egui::Id::new("pad panel")).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).interactable(false).show(ctx, |ui| {
++            let frame = if paper {
++                egui::Frame::popup(ui.style())
++                    .fill(Color32::from_rgb(246, 233, 196))
++                    .stroke(egui::Stroke::new(3.0, Color32::from_rgb(255, 255, 255)))
++                    .shadow(egui::epaint::Shadow { offset: [6, 8], blur: 0, spread: 0, color: Color32::from_black_alpha(90) })
++                    .corner_radius(10.0)
++            } else {
++                egui::Frame::popup(ui.style())
++            };
++            frame.inner_margin(14.0).show(ui, |ui| {
++                if paper {
++                    ui.visuals_mut().override_text_color = Some(ink);
++                }
++                ui.set_width(wide);
++                if touch {
++                    ui.horizontal(|ui| {
++                        let close = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++                            let close = ui.label(RichText::new("X").size(22.0).strong().color(accent)).rect;
++                            let title = shown.title.as_deref().unwrap_or("Menu");
++                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(title).size(18.0).strong().color(accent)).truncate()));
++                            close
++                        });
++                        inside.push((close.inner.expand(16.0), Tap::Close));
++                    });
++                } else if let Some(title) = &shown.title {
++                    ui.label(RichText::new(title).size(20.0).strong().color(accent));
++                }
++                ui.horizontal_wrapped(|ui| {
++                    ui.spacing_mut().item_spacing = Vec2::new(if touch { 16.0 } else { 10.0 }, if touch { 12.0 } else { 4.0 });
++                    if !touch {
++                        ui.label(RichText::new("LB").color(soft));
++                    }
++                    for &tab in &shown.tabs {
++                        let text = RichText::new(tab.name()).size(17.0);
++                        let response = ui.label(if tab == self.tab { text.strong().color(accent).underline() } else { text.color(soft) });
++                        inside.push((response.rect.expand2(Vec2::new(5.0, 8.0)), Tap::Tab(tab)));
++                    }
++                    if !touch {
++                        ui.label(RichText::new("RB").color(soft));
++                    }
++                });
++                ui.separator();
++                // where this page is, when it's inside another
++                if !self.pages.is_empty() {
++                    let names: Vec<&str> = std::iter::once(self.tab.name()).chain(self.pages.iter().map(|(_, name, _)| name.as_str())).collect();
++                    let names = names.join("  >  ");
++                    if touch {
++                        let back = ui.add(egui::Label::new(RichText::new(format!("<  Back    {names}")).size(16.0).strong().color(accent)).truncate());
++                        inside.push((back.rect.expand2(Vec2::new(8.0, 10.0)), Tap::Back));
++                    } else {
++                        ui.label(RichText::new(names).size(14.0).strong().color(soft));
++                    }
++                }
++                if shown.rows.is_empty() {
++                    ui.label("Nothing here yet.");
++                }
++                let picked = self.row.min(shown.rows.len().saturating_sub(1));
++                // each page keeps its own place in the list
++                egui::ScrollArea::vertical().id_salt((self.tab.name(), self.pages.len(), self.pages.last().map(|page| page.1.clone()))).max_height(list).min_scrolled_height(list).auto_shrink([false, false]).show(ui, |ui| {
++                    ui.spacing_mut().item_spacing.y = 1.0;
++                    if touch {
++                        ui.scroll_with_delta_animation(Vec2::new(0.0, self.dragged.take()), egui::style::ScrollAnimation::none());
++                    }
++                    for (index, row) in shown.rows.iter().enumerate() {
++                        let selected = index == picked;
++                        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), tall), egui::Sense::hover());
++                        let shown = rect.intersect(ui.clip_rect());
++                        if shown.height() > 6.0 {
++                            inside.push((shown, Tap::Row(index)));
++                        }
++                        if selected {
++                            ui.painter().rect_filled(rect, 5.0, stripe);
++                            if !touch {
++                                response.scroll_to_me(None);
++                            }
++                        }
++                        let color = if selected { accent } else if paper { ink } else { Color32::from_gray(220) };
++                        let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
++                        let value = match (&row.value, row.act) {
++                            (Some(value), Act::Open(_)) => Some(format!("{value}   >")),
++                            (None, Act::Open(_)) => Some(">".to_owned()),
++                            (Some(value), _) if (selected || touch) && row.changes() => Some(format!("<  {value}  >")),
++                            (value, _) => value.clone(),
++                        };
++                        if let Some(value) = value {
++                            // a long one leaves room for what it's the value of
++                            let text = egui::Label::new(RichText::new(value).size(15.0).color(color)).truncate();
++                            let most = line.available_width() * 0.62;
++                            let there = line.scope(|ui| {
++                                ui.set_max_width(most);
++                                ui.add(text).rect
++                            }).inner;
++                            if touch && row.changes() {
++                                // its arrows, each w/ half of it and some room around
++                                let (top, bottom) = (rect.top().max(shown.top()), rect.bottom().min(shown.bottom()));
++                                let half = |from: f32, to: f32| egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
++                                inside.push((half(there.left() - 14.0, there.center().x), Tap::Step(index, -1)));
++                                inside.push((half(there.center().x, rect.right()), Tap::Step(index, 1)));
++                            }
++                        }
++                        line.with_layout(Layout::left_to_right(Align::Center), |ui| {
++                            let label = RichText::new(&row.label).size(16.0).color(color);
++                            ui.add(egui::Label::new(if selected { label.strong() } else { label }).truncate());
++                        });
++                    }
++                });
++                ui.add_space(4.0);
++                // the picked row's note, always in the same place
++                egui::Frame::new().fill(note_back).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
++                    ui.set_width(ui.available_width());
++                    ui.set_height(note);
++                    ui.label(RichText::new(shown.rows.get(picked).map_or("", |row| row.note.as_str())).size(13.5));
++                });
++                ui.add_space(2.0);
++                ui.label(RichText::new(shown.said.clone().unwrap_or_else(|| format!("Now: {}", shown.place))).size(13.0).color(if shown.said.is_some() { accent } else { soft }));
++                let back = if self.pages.is_empty() { "close" } else { "back" };
++                if touch {
++                    return;
++                }
++                ui.label(RichText::new(format!("D-pad or stick: move    Left / right: change    A: pick    B: {back}    LB / RB: tabs    (keys: arrows, Enter, Esc, Q / E)")).size(11.5).color(soft));
++            });
++        });
++        spots.push((panel.response.rect, Tap::Nothing));
++        spots.append(&mut inside);
++        let Some(confirm) = &self.confirm else { return };
++        let question = egui::Area::new(egui::Id::new("pad panel question")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).interactable(false).show(ctx, |ui| {
++            egui::Frame::popup(ui.style())
++                .fill(if paper { Color32::from_rgb(255, 250, 235) } else { Color32::from_gray(30) })
++                .stroke(egui::Stroke::new(3.0, accent))
++                .shadow(egui::epaint::Shadow { offset: [5, 7], blur: 0, spread: 0, color: Color32::from_black_alpha(120) })
++                .corner_radius(10.0)
++                .inner_margin(18.0)
++                .show(ui, |ui| {
++                    if paper {
++                        ui.visuals_mut().override_text_color = Some(ink);
++                    }
++                    ui.set_width(if touch { wide * 0.8 } else { wide * 0.62 });
++                    ui.vertical_centered(|ui| {
++                        ui.label(RichText::new(&confirm.question).size(18.0).strong().color(if paper { ink } else { Color32::WHITE }));
++                        if confirm.most > 1 {
++                            ui.add_space(6.0);
++                            ui.label(RichText::new(format!("<   {}   >", confirm.count)).size(22.0).strong().color(accent));
++                            ui.label(RichText::new(if touch { "tap the arrows: how many" } else { "left / right: how many" }).size(12.0).color(soft));
++                        }
++                        ui.add_space(8.0);
++                        ui.label(RichText::new(if touch { "Yes               No" } else { "A: yes          B: no" }).size(16.0).strong().color(accent));
++                    });
++                });
++        });
++        // a finger answers it on its halves, and changes the count on its upper ones
++        let rect = question.response.rect;
++        let (across, down) = (rect.center().x, rect.center().y + rect.height() * 0.08);
++        spots.push((egui::Rect::EVERYTHING, Tap::Nothing));
++        spots.push((egui::Rect::from_min_max(egui::pos2(rect.left(), down), egui::pos2(across, rect.bottom())), Tap::Yes));
++        spots.push((egui::Rect::from_min_max(egui::pos2(across, down), rect.max), Tap::No));
++        if confirm.most > 1 {
++            spots.push((egui::Rect::from_min_max(rect.min, egui::pos2(across, down)), Tap::More(-1)));
++            spots.push((egui::Rect::from_min_max(egui::pos2(across, rect.top()), egui::pos2(rect.right(), down)), Tap::More(1)));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tabs_and_rows() {
++        let mut panel = PadPanel::default();
++        panel.show();
++        assert_eq!(panel.button(Button::DPadUp, 3, &Tab::ALL), None);
++        assert_eq!(panel.row, 2, "up from the top goes round to the bottom");
++        assert_eq!(panel.button(Button::South, 3, &Tab::ALL), Some(Press::Pick(Tab::Settings, 2)));
++        panel.button(Button::LeftTrigger, 3, &Tab::ALL);
++        assert_eq!((panel.tab, panel.row), (Tab::Program, 0), "LB from the first tab goes round to the last");
++        panel.button(Button::RightTrigger, 3, &Tab::ALL);
++        panel.button(Button::RightTrigger, 3, &Tab::ALL);
++        assert_eq!(panel.tab, Tab::Cheats);
++        assert_eq!(panel.button(Button::DPadRight, 3, &Tab::ALL), Some(Press::Change(Tab::Cheats, 0, 1)));
++        assert_eq!(panel.button(Button::South, 0, &Tab::ALL), None, "a tab w/o rows has nothing to pick");
++        assert_eq!(panel.button(Button::East, 3, &Tab::ALL), Some(Press::Close));
++        assert!(!panel.open);
++    }
++
++    #[test]
++    fn pages_and_questions() {
++        let mut panel = PadPanel::default();
++        panel.show();
++        panel.tab = Tab::Cheats;
++        panel.row = 4;
++        panel.enter(Page::Settings(4), "Give a sticker".to_owned());
++        assert_eq!((panel.page(), panel.row), (Some(Page::Settings(4)), 0));
++        panel.row = 2;
++        panel.enter(Page::Keys, "Flowers".to_owned());
++        // B goes back a page at a time, to the row it was on, and closes only from the first
++        assert_eq!(panel.button(Button::East, 6, &Tab::ALL), None);
++        assert_eq!((panel.page(), panel.row, panel.open), (Some(Page::Settings(4)), 2, true));
++        panel.button(Button::East, 8, &Tab::ALL);
++        assert_eq!((panel.page(), panel.row), (None, 4));
++        // a question: nothing happens till A, left and right are how many, B is no
++        let question = Confirm { act: Act::LoadSlot(3), question: "Give?".to_owned(), count: 1, most: 10 };
++        panel.confirm = Some(question.clone());
++        assert_eq!(panel.button(Button::DPadRight, 5, &Tab::ALL), None);
++        assert_eq!(panel.button(Button::DPadRight, 5, &Tab::ALL), None);
++        assert_eq!(panel.button(Button::South, 5, &Tab::ALL), Some(Press::Confirmed(Act::LoadSlot(3), 3)));
++        assert_eq!(panel.confirm, None);
++        panel.confirm = Some(question);
++        assert_eq!(panel.button(Button::East, 5, &Tab::ALL), None);
++        assert!(panel.confirm.is_none() && panel.open, "no closes the question, not the menu");
++        // another tab starts on its first page
++        panel.enter(Page::Pad, "Warp".to_owned());
++        panel.button(Button::RightTrigger, 5, &Tab::ALL);
++        assert!(panel.pages.is_empty());
++    }
++
++    #[test]
++    fn holding_a_direction_repeats() {
++        let mut panel = PadPanel::default();
++        panel.show();
++        let start = std::time::Instant::now();
++        let after = |ms: u64| start + std::time::Duration::from_millis(ms);
++        assert_eq!(panel.hold(Some((Button::DPadDown, false)), after(0)), None, "the d-pad's first press is the controller's own");
++        assert_eq!(panel.hold(Some((Button::DPadDown, false)), after(100)), None);
++        assert_eq!(panel.hold(Some((Button::DPadDown, false)), after(400)), Some(Button::DPadDown));
++        assert_eq!(panel.hold(Some((Button::DPadDown, false)), after(410)), None);
++        assert_eq!(panel.hold(None, after(420)), None);
++        assert_eq!(panel.hold(Some((Button::DPadRight, true)), after(430)), Some(Button::DPadRight), "the stick's counts at once");
++        assert_eq!(panel.hold(Some((Button::DPadRight, true)), after(2000)), None, "a value changes once a push");
++    }
++}
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
 index 0000000..0c6b2a1
@@ -2391,7 +4133,7 @@ index 0000000..0c6b2a1
 +    Some(dir)
 +}
 diff --git a/crates/zakuro/src/pro_controller.rs b/crates/zakuro/src/pro_controller.rs
-index 76f13aa..9dc4525 100644
+index 76f13aa..2485eaa 100644
 --- a/crates/zakuro/src/pro_controller.rs
 +++ b/crates/zakuro/src/pro_controller.rs
 @@ -5,13 +5,21 @@
@@ -2430,20 +4172,23 @@ index 76f13aa..9dc4525 100644
  /// the buttons in a full report, the byte after the report id each is in, its bit and the button it is,
  /// by where it sits as gilrs names them
  /// the Switch's A, B, X and Y are where the 3DS has them
-@@ -51,6 +64,8 @@ const FIRST_REACH: f32 = 1000.0;
+@@ -51,6 +64,10 @@ const FIRST_REACH: f32 = 1000.0;
  /// what a full report says, the buttons held plus the left and right sticks, x and y from -1 to 1, up positive
  #[derive(Debug, Clone, Default, PartialEq)]
  pub struct Report {
 +    /// whose controller, Nintendo's or Sony's
 +    pub vendor: u16,
++    /// what it's called
++    pub name: &'static str,
      pub buttons: Vec<Button>,
      pub left: [f32; 2],
      pub right: [f32; 2],
-@@ -91,16 +106,77 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
+@@ -91,16 +108,79 @@ pub fn parse(report: &[u8], calibration: &mut Calibration) -> Option<Report> {
      };
      let ((lx, ly), (rx, ry)) = (stick(6), stick(9));
      Some(Report {
 +        vendor: NINTENDO,
++        name: NAME,
          buttons,
          left: [calibration.axis(0, lx), calibration.axis(1, ly)],
          right: [calibration.axis(2, rx), calibration.axis(3, ry)],
@@ -2504,6 +4249,7 @@ index 76f13aa..9dc4525 100644
 +    let axis = |at: usize| ((report[at] as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
 +    Some(Report {
 +        vendor: SONY,
++        name: if dualsense { "DualSense" } else { "DualShock 4" },
 +        buttons: held,
 +        left: [axis(sticks), -axis(sticks + 1)],
 +        right: [axis(sticks + 2), -axis(sticks + 3)],
@@ -2518,7 +4264,7 @@ index 76f13aa..9dc4525 100644
      latest: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (Report, std::time::Instant)>>>,
  }
  
-@@ -111,9 +187,10 @@ impl Controllers {
+@@ -111,9 +191,10 @@ impl Controllers {
          controllers
      }
  
@@ -2531,8 +4277,19 @@ index 76f13aa..9dc4525 100644
          {
              let latest = self.latest.clone();
              if let Err(error) = std::thread::Builder::new().name("pro controllers".into()).spawn(move || reader::watch(&latest)) {
-@@ -124,7 +201,7 @@ impl Controllers {
+@@ -122,9 +203,18 @@ impl Controllers {
+         }
+     }
  
++    /// the controllers read here now, by their path and what each is called
++    pub fn present(&self) -> Vec<(String, &'static str)> {
++        #[cfg(any(target_os = "macos", windows))]
++        if let Ok(latest) = self.latest.lock() {
++            return latest.iter().map(|(path, (report, _))| (path.clone(), report.name)).collect();
++        }
++        Vec::new()
++    }
++
      /// the latest report of each controller sending full reports now
      pub fn reports(&self) -> Vec<Report> {
 -        #[cfg(target_os = "macos")]
@@ -2540,7 +4297,7 @@ index 76f13aa..9dc4525 100644
          {
              // a controller whose reports stopped (gone, or back to the simple mode gilrs reads) is gilrs's again
              let fresh = std::time::Duration::from_millis(500);
-@@ -132,18 +209,27 @@ impl Controllers {
+@@ -132,18 +222,27 @@ impl Controllers {
                  return latest.values().filter(|(_, at)| at.elapsed() < fresh).map(|(report, _)| report.clone()).collect();
              }
          }
@@ -2570,7 +4327,7 @@ index 76f13aa..9dc4525 100644
  
      type Latest = Arc<Mutex<BTreeMap<String, (Report, Instant)>>>;
  
-@@ -160,7 +246,7 @@ mod reader {
+@@ -160,7 +259,7 @@ mod reader {
          loop {
              reading.retain(|_, alive| alive.load(Ordering::Relaxed));
              for info in api.device_list() {
@@ -2579,7 +4336,7 @@ index 76f13aa..9dc4525 100644
                      continue;
                  }
                  let path = info.path().to_string_lossy().into_owned();
-@@ -170,11 +256,11 @@ mod reader {
+@@ -170,11 +269,11 @@ mod reader {
                  match api.open_path(info.path()) {
                      Ok(device) => {
                          let alive = Arc::new(AtomicBool::new(true));
@@ -2594,7 +4351,7 @@ index 76f13aa..9dc4525 100644
                                  reading.insert(path, alive);
                              }
                              Err(error) => log::warn!("could not start reading a Pro Controller, {error}"),
-@@ -191,21 +277,23 @@ mod reader {
+@@ -191,21 +290,23 @@ mod reader {
      }
  
      /// reads a controller till it goes away
@@ -2621,16 +4378,16 @@ index 76f13aa..9dc4525 100644
                      break;
                  }
              }
-@@ -239,7 +327,7 @@ mod tests {
+@@ -239,7 +340,7 @@ mod tests {
          let mut calibration = Calibration::default();
          for timer in 0..=255 {
              let parsed = parse(&report(timer, [0; 3], (2048, 2048), (2048, 2048)), &mut calibration).unwrap();
 -            assert_eq!(parsed, Report::default(), "timer {timer}");
-+            assert_eq!(parsed, Report { vendor: NINTENDO, ..Report::default() }, "timer {timer}");
++            assert_eq!(parsed, Report { vendor: NINTENDO, name: NAME, ..Report::default() }, "timer {timer}");
          }
      }
  
-@@ -270,6 +358,41 @@ mod tests {
+@@ -270,6 +371,41 @@ mod tests {
          assert_eq!(parse(&[0x30, 0], &mut calibration), None);
      }
  
@@ -2751,7 +4508,7 @@ index 6d8b6b7..4b99572 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..e111e44 100644
+index 5f8d429..b906300 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -26,10 +26,13 @@ pub enum Screens {
@@ -2883,7 +4640,31 @@ index 5f8d429..e111e44 100644
  /// how the top screen's 3D shows, for games that draw it
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  #[serde(rename_all = "snake_case")]
-@@ -560,12 +640,29 @@ pub struct Settings {
+@@ -454,6 +534,23 @@ impl Default for PadButtons {
+ }
+ 
+ impl PadButtons {
++    /// A, B, X and Y put where a kind of controller (its place in gamepad::STYLES) has them, the others stay.
++    /// Xbox's have the same letters elsewhere, on PlayStation the cross confirms and the circle goes back
++    pub fn set_style(&mut self, style: u8) {
++        (self.a, self.b, self.x, self.y) = match style {
++            1 => (Button::South, Button::East, Button::West, Button::North),
++            2 => (Button::South, Button::East, Button::North, Button::West),
++            _ => (Button::East, Button::South, Button::North, Button::West),
++        };
++    }
++
++    /// are A, B, X and Y where that kind of controller has them
++    pub fn has_style(&self, style: u8) -> bool {
++        let mut other = self.clone();
++        other.set_style(style);
++        other == *self
++    }
++
+     /// every binding w/ the name it goes by, to show and change them
+     pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 14] {
+         [
+@@ -560,18 +657,49 @@ pub struct Settings {
      pub stereo: Stereo3d,
      /// how deep games draw the 3D, the console's slider, 0 to 100
      pub depth_3d: u32,
@@ -2896,6 +4677,16 @@ index 5f8d429..e111e44 100644
      pub volume: f32,
      pub mute: bool,
      pub show_fps: bool,
++    /// the mouse pointer goes away while a controller's used, till the mouse moves
++    pub hide_cursor: bool,
++    /// says so on the screen when a controller's connected or disconnected
++    pub pad_notices: bool,
++    /// how long a message over the game stays, in tenths of a second, see MESSAGE_TIME
++    pub message_time: u32,
++    /// how big it is, in percent, see MESSAGE_SIZE
++    pub message_size: u32,
++    /// how long the next one waits after it, in tenths of a second, 0 takes its place at once
++    pub message_gap: u32,
 +    /// Sonic Generations: run its intro logos at full speed, muted
 +    pub skip_intro_logos: bool,
 +    /// Superstar Saga: the map's size over the top screen in the one-screen layout, F3 changes it
@@ -2913,7 +4704,44 @@ index 5f8d429..e111e44 100644
      /// a picture behind the library
      pub background: Option<PathBuf>,
      /// how much of it shows, 0 to 1
-@@ -612,10 +709,16 @@ impl Default for Settings {
+     pub background_opacity: f32,
+     pub keys: Keys,
+     pub pad: PadButtons,
++    /// whose controller it is, by its place in gamepad::STYLES: what its buttons are called
++    pub pad_style: u8,
++    /// the two controller buttons that pause together, by their place in gamepad::PAUSES, 0 is off
++    pub pad_pause: u8,
+     /// the enhancements turned on, by name, for each game by its title id
+     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
+     /// what each game has of its own, by its title id
+@@ -593,6 +721,26 @@ pub struct Settings {
+     pub room_port: u16,
+ }
+ 
++/// what messages over the game can be set to: how long they stay and the time between two in tenths of a second, the size in percent
++pub const MESSAGE_TIME: [u32; 10] = [15, 20, 25, 30, 35, 40, 50, 60, 80, 100];
++pub const MESSAGE_SIZE: [u32; 8] = [60, 80, 100, 125, 150, 175, 200, 250];
++pub const MESSAGE_GAP: [u32; 9] = [0, 5, 10, 15, 20, 25, 30, 40, 50];
++
++/// the one of these closest to a value, which a file can have anything in
++pub fn nearest(all: &[u32], value: u32) -> u32 {
++    all.iter().copied().min_by_key(|one| one.abs_diff(value)).unwrap_or(value)
++}
++
++impl Settings {
++    /// gives the menus how messages over the game show
++    pub fn style_messages(&self, menus: &mut crate::menus::Menus) {
++        let tenths = |all: &[u32], value: u32| std::time::Duration::from_millis(u64::from(nearest(all, value)) * 100);
++        menus.message_time = tenths(&MESSAGE_TIME, self.message_time);
++        menus.message_gap = tenths(&MESSAGE_GAP, self.message_gap);
++        menus.message_size = nearest(&MESSAGE_SIZE, self.message_size) as f32 / 100.0;
++    }
++}
++
+ impl Default for Settings {
+     fn default() -> Self {
+         Settings {
+@@ -612,14 +760,27 @@ impl Default for Settings {
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
              depth_3d: 50,
@@ -2922,6 +4750,11 @@ index 5f8d429..e111e44 100644
              volume: 1.0,
              mute: false,
              show_fps: false,
++            hide_cursor: true,
++            pad_notices: true,
++            message_time: 40,
++            message_size: 100,
++            message_gap: 0,
 +            skip_intro_logos: true,
 +            map_size: MapSize::Medium,
 +            button_size: ButtonSize::Full,
@@ -2930,7 +4763,13 @@ index 5f8d429..e111e44 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -749,6 +852,25 @@ fn path() -> Option<PathBuf> {
+             pad: PadButtons::default(),
++            pad_style: 0,
++            pad_pause: 0,
+             enhancements: std::collections::BTreeMap::new(),
+             per_game: std::collections::BTreeMap::new(),
+             camera: CameraSource::Webcam,
+@@ -749,6 +910,25 @@ fn path() -> Option<PathBuf> {
  mod tests {
      use super::*;
  

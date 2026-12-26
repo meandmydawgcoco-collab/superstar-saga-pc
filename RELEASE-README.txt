@@ -17,7 +17,8 @@ Controls: a controller works like the 3DS's buttons.
   Esc ........ Zakuro's menu (settings, controls, save states)
   F5 / F8 .... save state / load state
   Tab ........ fast forward (held)
-  F2 / F10 ... arrange the two screens
+  F2 ......... the menu: settings, buttons, save states (or hold the left stick in)
+  F9 / F10 ... arrange the two screens
   F3 ......... map size over the top screen (Small, Medium, Large, Off)
   F11 ........ full screen on / off
 

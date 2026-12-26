@@ -154,7 +154,7 @@ there. Each player's PC does that one step for their own copy.
 - Only the European version has been played. The American and Japanese ones should work the same
   but haven't been tried.
 - The one-screen layout decides by colour. A screen it hasn't seen may show both screens when one
-  would do, or one when both would be better; **F2** always switches.
+  would do, or one when both would be better; **F9** always switches.
 - Only Windows is built. Zakuro and 3dsrecomp run on Linux and macOS too; a build for them is
   future work.
 - The 3D slider effect (stereoscopic 3D) isn't used; the game is shown in 2D.

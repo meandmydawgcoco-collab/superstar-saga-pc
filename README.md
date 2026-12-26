@@ -39,9 +39,9 @@ recompilation. Made and tested with the European version.
   or Small (Zakuro's menu or RecompLauncher's settings): they shrink into their corners.
   **Buttons at the Top Right** puts all of them and the map together in the top right corner instead. In battles the
   brothers' stat cards no longer take a second screen; the how-to of an attack, items and Bros. Attacks still do. When the bottom screen shows more (the menu, shops, Bowser's
-  Minions) both screens come back by themselves. **F2** switches to the classic two-screen layouts.
+  Minions) both screens come back by themselves. **F9** switches to the classic two-screen layouts.
 - **Upscaling:** the launcher sets 3x the 3DS's resolution (up to 8x in Zakuro's menu).
-- **Extras:** **F2** cycles the screen layouts, **Tab** fast-forwards, save states on **F5 / F8**,
+- **Extras:** **F2** opens a menu with every setting, made for a controller as much as for a mouse, **F9** cycles the screen layouts, **Tab** fast-forwards, save states on **F5 / F8**,
   and your save is backed up before every start (the last 10 are kept). What's done and what's still
   being worked on is in [docs/remaster-status.md](docs/remaster-status.md).
 - **Sound and music** play.
@@ -96,9 +96,11 @@ On the keyboard:
 | Mouse or touch screen | Touches the bottom screen (and the buttons drawn over the top screen) |
 | Esc | Zakuro's menu (settings, controls, save states) |
 | F5 / F8 | Save state / load state |
-| F2 or F9 / F10 | Change how the two screens are arranged |
+| F2 | The menu over the game: settings, keys and buttons, save states (your own cheat file's cheats too) |
+| F9 / F10 | Change how the two screens are arranged |
 | F3 | Map size over the top screen: Tiny, Small, Medium, Large, Off |
 | Left stick click (controller) | Hide the map / bring it back at the same size |
+| Left stick held in (half a second) | The F2 menu |
 | F11 | Full screen on and off |
 | Tab (held) | Fast forward |
 
