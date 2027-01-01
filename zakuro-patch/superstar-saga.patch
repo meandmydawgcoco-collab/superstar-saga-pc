@@ -7104,8 +7104,258 @@ index b60cb43..2e95e52 100644
              (ScreenLayout::BottomOnly, (None, Some((20.0, 140.0, 960.0, 720.0)))),
          ] {
              let (top, bottom) = layout(1000, 1000, arrangement, ScreenOrientation::North, TOP_WIDTH, true);
+diff --git a/crates/zakuro-gpu/src/interpolation.rs b/crates/zakuro-gpu/src/interpolation.rs
+index 5bdbee2..e4d5d1e 100644
+--- a/crates/zakuro-gpu/src/interpolation.rs
++++ b/crates/zakuro-gpu/src/interpolation.rs
+@@ -91,11 +91,11 @@ pub(crate) struct Interpolation {
+     now: HashMap<u64, Drawn>,
+     /// uniforms in between given back, for the next ones instead of allocating
+     spare: Option<Box<Uniforms>>,
+-    /// the uniforms each program places its vertices w/, by its fingerprint, its entry point,
++    /// the uniforms each program places its vertices w/, by its fingerprint, its entry point, its bool uniforms,
+     /// the outputs that place them and those of the textures' coords (see ShaderUnit::uniforms_feeding),
+     /// the ones it may read for the coords too second
+     /// only those move in between, a texture's offset into a sprite sheet or a flag stay as the frame has them
+-    placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
++    placing: HashMap<(u64, u32, u16, u16, u16), (u128, u128)>,
+     /// this frame's counts, see Matches
+     draws: u32,
+     matched: u32,
+@@ -130,8 +130,16 @@ impl Interpolation {
+     /// the uniforms halfway between the draw's and those of the frame b4's draw that matches it, to draw it again in between
+     /// none when they're the same, it has no match, it jumped, or nothing is drawn in between
+     /// the draw's own are kept for the next frame's to match, a draw thru a geometry shader is left as is
++    /// flat says whether it's 2D (see draws_flat), only asked for one whose textures' coords may have changed
+     /// give the uniforms back once drawn w/
+-    pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
++    pub(crate) fn draw(
++        &mut self,
++        registers: &[u32],
++        vertex: &ShaderUnit,
++        geometry: Option<&ShaderUnit>,
++        between: bool,
++        flat: impl FnOnce() -> bool,
++    ) -> Option<Box<Uniforms>> {
+         self.draws += 1;
+         let key = key(registers, vertex, geometry);
+         let drawn = self.now.entry(key).or_default();
+@@ -149,7 +157,7 @@ impl Interpolation {
+         let (outputs, coordinates) = crate::raster::placing_outputs(registers);
+         let (placing, shared) = *self
+             .placing
+-            .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
++            .entry((vertex.fingerprint(), vertex.entry_point, vertex.bool_uniforms, outputs, coordinates))
+             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+         let drawn = self.before.get_mut(&key)?;
+         let now = self.now.get_mut(&key)?;
+@@ -170,6 +178,11 @@ impl Interpolation {
+         if !before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| changes(uniform, before, now)) {
+             return None;
+         }
++        // a 2D sprite whose place in its sheet changed is another picture, like a counter's next digit, and is as the frame has it:
++        // its rectangle, in the uniforms too, halfway to another's cuts the sheet at the wrong place (Sonic Generations' timer)
++        if before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| shared(uniform) && before != now) && flat() {
++            return None;
++        }
+         let mut between = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+         let mut jumped = false;
+         // a component jumps when its move differs from its move the frame b4 by more than JUMP says,
+@@ -307,22 +320,22 @@ mod tests {
+     #[test]
+     fn draws_match_the_frame_before_in_order() {
+         let mut interpolation = Interpolation::default();
+-        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true).is_none(), "nothing before");
+-        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true).is_none());
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none());
++        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true, || false).is_none(), "nothing before");
++        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true, || false).is_none());
++        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, || false).is_none());
+         let first = interpolation.frame_done();
+         assert_eq!(first, Matches { draws: 3, matched: 0, moved: 0, jumped: 0, jumping: 0 });
+         assert!(!first.smooth());
+ 
+-        let between = interpolation.draw(&registers(3), &unit(0.5), None, true).expect("moved");
++        let between = interpolation.draw(&registers(3), &unit(0.5), None, true, || false).expect("moved");
+         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.25]);
+         assert_eq!(between[1], [0.0, 1.0, 0.0, 2.0]);
+         interpolation.give_back(between);
+-        let between = interpolation.draw(&registers(3), &unit(4.2), None, true).expect("the second matches the second");
++        let between = interpolation.draw(&registers(3), &unit(4.2), None, true, || false).expect("the second matches the second");
+         assert!((between[0][3] - 4.1).abs() < 1e-6);
+         interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none(), "stayed");
+-        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true).is_none(), "new");
++        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true, || false).is_none(), "stayed");
++        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true, || false).is_none(), "new");
+         let second = interpolation.frame_done();
+         assert_eq!(second, Matches { draws: 4, matched: 3, moved: 2, jumped: 0, jumping: 0 });
+         assert!(second.smooth());
+@@ -353,17 +366,22 @@ mod tests {
+         };
+         let mut interpolation = Interpolation::default();
+         for (x, shared) in [(0.0, 0.3), (0.1, 5.0)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true) {
++            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true, || false) {
+                 interpolation.give_back(between);
+             }
+             interpolation.frame_done();
+         }
+-        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true).expect("its place moved");
++        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true, || false).expect("its place moved");
+         assert!((between[0][3] - 0.15).abs() < 1e-6);
+         assert_eq!(between[20][0], -5.0, "the shared one as the frame has it");
+         interpolation.give_back(between);
+         assert_eq!(interpolation.frame_done().jumped, 0);
+-        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true).is_none(), "only the shared one changed, and jumped");
++        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true, || false).is_none(), "only the shared one changed, and jumped");
++        interpolation.frame_done();
++        // drawn in 2D it's a counter's next digit, its place isn't between the two digits' either
++        assert!(interpolation.draw(&registers, &at(0.3, 6.1), None, true, || true).is_none(), "another picture of the sheet");
++        interpolation.frame_done();
++        assert!(interpolation.draw(&registers, &at(0.4, 6.1), None, true, || true).is_some(), "the same picture moves");
+     }
+ 
+     /// a model going on like it went moves in between however fast, thru zero too, once it's moved a frame, its first move that fast jumps
+@@ -372,7 +390,7 @@ mod tests {
+         let mut interpolation = Interpolation::default();
+         let mut moved = Vec::new();
+         for x in [-16.3, -5.7, 5.1, 16.2, 27.5] {
+-            let between = interpolation.draw(&registers(3), &unit(x), None, true);
++            let between = interpolation.draw(&registers(3), &unit(x), None, true, || false);
+             moved.push(between.is_some());
+             if let Some(between) = between {
+                 interpolation.give_back(between);
+@@ -407,12 +425,12 @@ mod tests {
+         };
+         let mut interpolation = Interpolation::default();
+         for (t, turn) in [(0.0, 0.8), (1.0, 0.75)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(t, turn), None, true) {
++            if let Some(between) = interpolation.draw(&registers, &at(t, turn), None, true, || false) {
+                 interpolation.give_back(between);
+             }
+             interpolation.frame_done();
+         }
+-        let between = interpolation.draw(&registers, &at(2.0, -0.6), None, true).expect("the bone moved");
++        let between = interpolation.draw(&registers, &at(2.0, -0.6), None, true, || false).expect("the bone moved");
+         assert!((between[20][3] - 12.05).abs() < 1e-5, "the steady rows halfway");
+         assert!((between[22][2] - 0.075).abs() < 1e-6, "the row that jumped halfway too, not as the frame has it");
+         interpolation.give_back(between);
+@@ -426,8 +444,8 @@ mod tests {
+     fn draws_that_keep_jumping_count_apart() {
+         let mut interpolation = Interpolation::default();
+         let mut frame = |batch: f32, model: f32| {
+-            let batch = interpolation.draw(&registers(3), &unit(batch), None, true);
+-            let model = interpolation.draw(&registers(4), &unit(model), None, true);
++            let batch = interpolation.draw(&registers(3), &unit(batch), None, true, || false);
++            let model = interpolation.draw(&registers(4), &unit(model), None, true, || false);
+             for between in [batch, model].into_iter().flatten() {
+                 interpolation.give_back(between);
+             }
+@@ -444,7 +462,7 @@ mod tests {
+         let jumps: Vec<(u32, u32)> = [0.0, 0.0, 5.0, 5.0, 10.0, 10.0, 15.0]
+             .into_iter()
+             .map(|x| {
+-                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true) {
++                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true, || false) {
+                     interpolation.give_back(between);
+                 }
+                 let matches = interpolation.frame_done();
+@@ -458,13 +476,13 @@ mod tests {
+     #[test]
+     fn draws_drawn_the_other_way_round_match_the_nearest() {
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(-3.7), None, true);
+-        interpolation.draw(&registers(3), &unit(3.7), None, true);
++        interpolation.draw(&registers(3), &unit(-3.7), None, true, || false);
++        interpolation.draw(&registers(3), &unit(3.7), None, true, || false);
+         interpolation.frame_done();
+-        let right = interpolation.draw(&registers(3), &unit(3.8), None, true).expect("the right eye");
++        let right = interpolation.draw(&registers(3), &unit(3.8), None, true, || false).expect("the right eye");
+         assert!((right[0][3] - 3.75).abs() < 1e-6);
+         interpolation.give_back(right);
+-        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true).expect("the left eye");
++        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true, || false).expect("the left eye");
+         assert!((left[0][3] + 3.65).abs() < 1e-6);
+         interpolation.give_back(left);
+         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
+@@ -475,16 +493,16 @@ mod tests {
+     #[test]
+     fn jumps_are_not_drawn_in_between() {
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(100.0), None, true);
+-        interpolation.draw(&registers(4), &unit(0.0), None, true);
++        interpolation.draw(&registers(3), &unit(100.0), None, true, || false);
++        interpolation.draw(&registers(4), &unit(0.0), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers(3), &unit(120.0), None, true).expect("a fifth of its distance");
++        let between = interpolation.draw(&registers(3), &unit(120.0), None, true, || false).expect("a fifth of its distance");
+         interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true).is_none(), "a flag flipped");
++        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true, || false).is_none(), "a flag flipped");
+         let matches = interpolation.frame_done();
+         assert_eq!(matches, Matches { draws: 2, matched: 2, moved: 1, jumped: 1, jumping: 0 });
+         assert!(!matches.smooth());
+-        interpolation.draw(&registers(3), &unit(200.0), None, true);
++        interpolation.draw(&registers(3), &unit(200.0), None, true, || false);
+         assert_eq!(interpolation.frame_done().jumped, 1, "five sixths of its distance");
+     }
+ 
+@@ -493,10 +511,10 @@ mod tests {
+     fn geometry_shaders_are_drawn_as_they_are() {
+         let mut interpolation = Interpolation::default();
+         let geometry = unit(0.0);
+-        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true);
++        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true, || false);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true).is_none(), "no geometry stage");
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true).is_none());
++        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true, || false).is_none(), "no geometry stage");
++        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true, || false).is_none());
+         assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 1, moved: 0, jumped: 0, jumping: 0 });
+     }
+ 
+@@ -522,16 +540,16 @@ mod tests {
+             unit
+         };
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.0, 0.25), None, true);
++        interpolation.draw(&registers, &at(0.0, 0.25), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true).expect("moved");
++        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true, || false).expect("moved");
+         assert_eq!(between[0], [1.0, 0.0, 0.0, 0.2]);
+         assert_eq!(between[1], [0.5, 0.0, 0.0, 0.0], "the next sprite, not half of each");
+         interpolation.give_back(between);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true).is_none(), "only the sprite changed");
++        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true, || false).is_none(), "only the sprite changed");
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true).is_some(), "the sprite's jump does not count");
++        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true, || false).is_some(), "the sprite's jump does not count");
+     }
+ 
+     /// uniforms the coords may read thru an addr register too (a block holding both a sprite's place and its
+@@ -555,13 +573,13 @@ mod tests {
+             unit
+         };
+         let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.25), None, true);
++        interpolation.draw(&registers, &at(0.25), None, true, || false);
+         interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.5), None, true).is_none(), "a step between round values");
++        assert!(interpolation.draw(&registers, &at(0.5), None, true, || false).is_none(), "a step between round values");
+         interpolation.frame_done();
+-        interpolation.draw(&registers, &at(0.3), None, true);
++        interpolation.draw(&registers, &at(0.3), None, true, || false);
+         interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4), None, true).expect("a move");
++        let between = interpolation.draw(&registers, &at(0.4), None, true, || false).expect("a move");
+         assert!((between[20][3] - 0.35).abs() < 1e-6);
+     }
+ }
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..dd0fbec 100644
+index 2b4a1e9..343c9e3 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,6 +20,7 @@ pub mod shader;
@@ -7270,6 +7520,18 @@ index 2b4a1e9..dd0fbec 100644
          if self.scouting {
              self.prepare_shaders();
              let handed = raster::hand_out(
+@@ -1112,7 +1249,10 @@ impl Gpu {
+         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
+         let twins = self.resources.twins();
+         let between = match self.interpolation.as_mut() {
+-            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
++            Some(interpolation) => {
++                let flat = || raster::draws_flat(&self.internal, &self.vertex_shader);
++                interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins, flat)
++            }
+             None => None,
+         };
+         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
 diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
 index 97e2f48..7c721cd 100644
 --- a/crates/zakuro-gpu/src/raster.rs
@@ -7456,6 +7718,99 @@ index 617c3c5..caf7a11 100644
          self.surfaces[target].guard_writes(memory);
          self.overdrawn(target, (0, self.surfaces[target].height), None);
          self.capture(target)?;
+diff --git a/crates/zakuro-gpu/src/shader/mod.rs b/crates/zakuro-gpu/src/shader/mod.rs
+index 01dc563..380f85a 100644
+--- a/crates/zakuro-gpu/src/shader/mod.rs
++++ b/crates/zakuro-gpu/src/shader/mod.rs
+@@ -558,8 +558,10 @@ impl Program {
+     /// in what the program can run from its entry point, one bit each
+     /// the ones read as they are and the ones read thru an addr register, which can be any from the one named on
+     /// the addr registers and the conditions are left out, they pick what runs instead of feeding what it works out
+-    pub(crate) fn uniforms_feeding(&self, entry: u32, outputs: u16) -> (u128, u128) {
+-        let reached = self.reached(entry);
++    /// w/ the bool uniforms as they are, a title's shader for every material skins its vertices or not by one of those,
++    /// and the bones the draw b4 left there place nothing of a draw that doesn't (Sonic Generations' stages)
++    pub(crate) fn uniforms_feeding(&self, entry: u32, bools: u16, outputs: u16) -> (u128, u128) {
++        let reached = self.reached(entry, bools);
+         // outputs 0x00 to 0x0F and temps 0x10 to 0x1F, like both destinations and sources number them
+         let mut wanted = outputs as u32;
+         let (mut uniforms, mut indexed) = (0u128, 0u128);
+@@ -591,9 +593,11 @@ impl Program {
+         }
+     }
+ 
+-    /// the instructions the program can run from its entry point, thru whichever way each branch goes
+-    fn reached(&self, entry: u32) -> Vec<bool> {
++    /// the instructions the program can run from its entry point, the way the bool uniforms send it and thru whichever way
++    /// each other branch goes
++    fn reached(&self, entry: u32, bools: u16) -> Vec<bool> {
+         let mut reached = vec![false; self.ops.len()];
++        let set = |op: &Op| bools & (1 << op.instruction.bool_index()) != 0;
+         let mut walked = std::collections::HashSet::new();
+         let mut ranges = vec![(entry, self.ops.len() as u32)];
+         while let Some((start, end)) = ranges.pop() {
+@@ -607,11 +611,21 @@ impl Program {
+                 let (destination, count) = op.instruction.flow_target();
+                 match op.opcode {
+                     OpCode::End => break,
++                    OpCode::CallU if !set(op) => {}
+                     OpCode::Call | OpCode::CallC | OpCode::CallU => ranges.push((destination, destination + count)),
+-                    OpCode::JmpC | OpCode::JmpU => ranges.push((destination, end)),
++                    OpCode::JmpC => ranges.push((destination, end)),
++                    // the low bit of its count flips the condition, see flow_condition
++                    OpCode::JmpU if set(op) == (count & 1 == 0) => {
++                        ranges.push((destination, end));
++                        break;
++                    }
+                     OpCode::IfC | OpCode::IfU => {
+                         let (then, otherwise, next) = if_ranges(pc, destination, count);
+-                        ranges.extend([then, otherwise]);
++                        match op.opcode {
++                            OpCode::IfU if set(op) => ranges.push(then),
++                            OpCode::IfU => ranges.push(otherwise),
++                            _ => ranges.extend([then, otherwise]),
++                        }
+                         if next <= pc {
+                             break;
+                         }
+@@ -645,8 +659,8 @@ impl ShaderUnit {
+     /// sheet, or a palette where a title's shader for every material keeps such offsets too, is of the second
+     pub(crate) fn uniforms_feeding(&self, outputs: u16, coordinates: u16) -> (u128, u128) {
+         let Some(program) = &self.decoded else { return ((1 << FLOAT_UNIFORMS) - 1, 0) };
+-        let (direct, indexed) = program.uniforms_feeding(self.entry_point, outputs);
+-        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
++        let (direct, indexed) = program.uniforms_feeding(self.entry_point, self.bool_uniforms, outputs);
++        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, self.bool_uniforms, coordinates);
+         let own = direct | (indexed & !(textured | textured_indexed));
+         (own, indexed & textured_indexed & !textured & !own)
+     }
+@@ -1290,6 +1304,26 @@ mod tests {
+         unit.prepare();
+         let own = ((1 << 30) - 1) & !((1 << 20) - 1);
+         assert_eq!(unit.uniforms_feeding(0b001, 0b100), (own, ((1 << 96) - 1) & !((1 << 30) - 1)));
++        // b0 picks a palette at c[a0.x + 20] or c4 (ifu), b1 jumps over c5 (jmpu), and jumps when it's not set w/ the low bit
++        for (flipped, over) in [(0, 0b10), (1, 0b00)] {
++            let skinned = [
++                (0x27 << 26) | (2 << 10) | 1,
++                arithmetic(dp4, 0x00, 1, 0x20 + 20, 0x00),
++                arithmetic(dp4, 0x00, 0, 0x20 + 4, 0x00),
++                (0x2D << 26) | (1 << 22) | (5 << 10) | flipped,
++                arithmetic(dp4, 0x01, 0, 0x20 + 5, 0x00),
++                end,
++            ];
++            let mut unit = unit_with(&skinned, &[IDENTITY]);
++            unit.prepare();
++            let mut feeding = |bools: u16| {
++                unit.bool_uniforms = bools;
++                unit.uniforms_feeding(0b011, 0).0
++            };
++            assert_eq!(feeding(over), 1 << 4, "not skinned, jumped over");
++            assert_eq!(feeding(over | 1), palette, "skinned");
++            assert_eq!(feeding((over ^ 0b10) | 1), palette | 1 << 5, "not jumped over");
++        }
+     }
+ 
+     /// the batches give exactly what the interpreter gives,
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
 index 0000000..f80a4a3
@@ -7910,7 +8265,7 @@ index c1278b1..0841051 100644
  the working directory or where saves live, for titles that render text with it.
  ";
 diff --git a/crates/zakuro/src/gamepad.rs b/crates/zakuro/src/gamepad.rs
-index 8547446..2527181 100644
+index 8547446..8b453ce 100644
 --- a/crates/zakuro/src/gamepad.rs
 +++ b/crates/zakuro/src/gamepad.rs
 @@ -4,7 +4,7 @@
@@ -7982,7 +8337,7 @@ index 8547446..2527181 100644
      }
  
      pub fn set_buttons(&mut self, buttons: PadButtons) {
-@@ -39,26 +76,65 @@ impl Gamepads {
+@@ -39,26 +76,72 @@ impl Gamepads {
  
      /// takes in what the controllers did since the last call and returns the buttons pressed meanwhile
      pub fn poll(&mut self) -> Vec<Button> {
@@ -8000,7 +8355,12 @@ index 8547446..2527181 100644
          if let Some(gilrs) = &mut self.gilrs {
              while let Some(event) = gilrs.next_event() {
                  match event.event {
-                     EventType::ButtonPressed(button, _) if !left_out(&gilrs.gamepad(event.id), &reports) => pressed.push(button),
+-                    EventType::ButtonPressed(button, _) if !left_out(&gilrs.gamepad(event.id), &reports) => pressed.push(button),
++                    EventType::ButtonPressed(button, _) if !left_out(&gilrs.gamepad(event.id), &reports) => {
++                        let pad = gilrs.gamepad(event.id);
++                        used(pad.vendor_id().unwrap_or(0), pad.name());
++                        pressed.push(button);
++                    }
                      EventType::Connected => {
 -                        log::info!("controller connected, {}", gilrs.gamepad(event.id).name());
 +                        let pad = gilrs.gamepad(event.id);
@@ -8021,6 +8381,9 @@ index 8547446..2527181 100644
 +            self.tell(&name, came, vendor);
 +        }
          let held: Vec<Button> = reports.iter().flat_map(|report| report.buttons.iter().copied()).collect();
++        if let Some(report) = reports.iter().find(|report| report.buttons.iter().any(|button| !self.pro_held.contains(button))) {
++            used(report.vendor, "");
++        }
          pressed.extend(held.iter().filter(|button| !self.pro_held.contains(button)));
          self.pro_held = held;
          pressed
@@ -8050,7 +8413,7 @@ index 8547446..2527181 100644
      /// does a controller hold button down
      pub fn holding(&self, button: Button) -> bool {
          let reports = self.pro.reports();
-@@ -85,7 +161,7 @@ impl Gamepads {
+@@ -85,7 +168,7 @@ impl Gamepads {
                  continue;
              }
              for (button, bound) in self.buttons.map() {
@@ -8059,7 +8422,7 @@ index 8547446..2527181 100644
                      state.buttons.set(button, true);
                  }
              }
-@@ -122,8 +198,73 @@ fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2]) {
+@@ -122,8 +205,111 @@ fn sticks(state: &mut InputState, [x, y]: [f32; 2], [cx, cy]: [f32; 2]) {
      }
  }
  
@@ -8070,16 +8433,54 @@ index 8547446..2527181 100644
 +    format!("{} {}", if name.is_empty() { "Controller" } else { name }, if came { "connected" } else { "disconnected" })
 +}
 +
-+/// the kinds of controller a player can say they have, the first says where a button is instead of its name
-+pub const STYLES: [&str; 4] = ["Any (by place)", "Xbox", "PlayStation", "Nintendo"];
++/// the kinds of controller a player can say they have, the first goes by the controller that was used last
++pub const STYLES: [&str; 4] = ["Auto", "Xbox", "PlayStation", "Nintendo"];
 +static STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++/// the kind the last used controller is, 0 when there was none or it isn't known
++static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// a controller's kind by who made it, or by its name: Windows calls everything it drives as an Xbox one that
++fn kind(vendor: u16, name: &str) -> u8 {
++    match vendor {
++        0x045e => 1,
++        SONY => 2,
++        NINTENDO => 3,
++        _ if name.to_lowercase().contains("xbox") || name.to_lowercase().contains("xinput") => 1,
++        _ => 0,
++    }
++}
++
++/// remembers what kind of controller is used now
++fn used(vendor: u16, name: &str) {
++    let kind = kind(vendor, name);
++    if kind != 0 {
++        SEEN.store(kind, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// the kind buttons are named after: what the player said, or on Auto the last used controller's
++fn style() -> u8 {
++    match STYLE.load(std::sync::atomic::Ordering::Relaxed) {
++        0 => SEEN.load(std::sync::atomic::Ordering::Relaxed),
++        style => style,
++    }
++}
++
++/// a kind as the menu shows it, Auto w/ what it found
++pub fn style_name(at: u8) -> String {
++    let name = STYLES.get(usize::from(at)).copied().unwrap_or(STYLES[0]);
++    match (at, SEEN.load(std::sync::atomic::Ordering::Relaxed)) {
++        (0, seen) if seen != 0 => format!("{name} ({})", STYLES[usize::from(seen)]),
++        _ => name.to_owned(),
++    }
++}
 +
 +/// from now on buttons are called what this kind of controller calls them
 +pub fn set_style(style: u8) {
 +    STYLE.store(style, std::sync::atomic::Ordering::Relaxed);
 +}
 +
-+/// the two buttons that pause the game when pressed together, the first is off
++/// the two buttons that pause the game (or open the Esc menu) when pressed together, the first is off
 +pub const PAUSES: [Option<(Button, Button)>; 5] = [
 +    None,
 +    Some((Button::North, Button::RightTrigger)),
@@ -8098,7 +8499,7 @@ index 8547446..2527181 100644
 +
 +/// a controller button as a person would call it, by the kind of controller they have
  pub fn button_name(button: Button) -> &'static str {
-+    let style = STYLE.load(std::sync::atomic::Ordering::Relaxed);
++    let style = style();
 +    let own = match (style, button) {
 +        (1, Button::South) | (3, Button::East) => "A",
 +        (1, Button::East) | (3, Button::South) => "B",
@@ -8134,7 +8535,7 @@ index 8547446..2527181 100644
      match button {
          Button::South => "Bottom face",
          Button::East => "Right face",
-@@ -153,6 +294,21 @@ mod tests {
+@@ -153,6 +339,21 @@ mod tests {
      use super::*;
  
      /// w/ no controller, or no way to ask for one, the keyboard's input goes thru as it was
@@ -8156,7 +8557,7 @@ index 8547446..2527181 100644
      #[test]
      fn no_controller_leaves_the_keyboard_alone() {
          let gamepads = Gamepads::new(PadButtons::default());
-@@ -165,3 +321,21 @@ mod tests {
+@@ -165,3 +366,21 @@ mod tests {
          assert_eq!((applied.circle_x, applied.circle_y, applied.touch), (1.0, 0.0, Some((1, 2))));
      }
  }
@@ -8179,19 +8580,24 @@ index 8547446..2527181 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
-index c35a919..968a3c7 100644
+index c35a919..c732416 100644
 --- a/crates/zakuro/src/gui.rs
 +++ b/crates/zakuro/src/gui.rs
-@@ -9,6 +9,8 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+@@ -9,6 +9,13 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
  
  pub struct Gui {
      pub ctx: egui::Context,
 +    /// keys a controller stands in for, given to egui w/ its next frame
 +    keys: Vec<egui::Key>,
++    /// where a controller moves to next, past a number w/o changing it
++    moving: Option<egui::FocusDirection>,
++    /// the number that's picked, and is it being changed: a controller's A starts and ends that
++    number: Option<(egui::Id, egui::WidgetType)>,
++    changing: bool,
      state: egui_winit::State,
  }
  
-@@ -16,6 +18,15 @@ impl Gui {
+@@ -16,6 +23,15 @@ impl Gui {
      pub fn new(window: &Window) -> Gui {
          let ctx = egui::Context::default();
          ctx.set_fonts(fonts(system_fonts()));
@@ -8207,23 +8613,41 @@ index c35a919..968a3c7 100644
          let state = egui_winit::State::new(
              ctx.clone(),
              ViewportId::ROOT,
-@@ -24,7 +35,7 @@ impl Gui {
+@@ -24,7 +40,7 @@ impl Gui {
              None,
              Some(8192),
          );
 -        Gui { ctx, state }
-+        Gui { ctx, keys: Vec::new(), state }
++        Gui { ctx, keys: Vec::new(), moving: None, number: None, changing: false, state }
      }
  
      /// hands egui an event, true when it wants it for itself
-@@ -41,9 +52,27 @@ impl Gui {
+@@ -41,10 +57,78 @@ impl Gui {
          self.ctx.egui_wants_pointer_input()
      }
  
++    /// picks the first thing there when nothing is
++    pub fn pick_first(&mut self) {
++        if self.keys.is_empty() && self.ctx.memory(|memory| memory.focused().is_none()) {
++            self.keys.push(egui::Key::Tab);
++        }
++    }
++
 +    /// presses a key for a controller. w/ nothing picked yet the first press picks the first thing there
 +    pub fn press(&mut self, key: egui::Key) {
 +        let picked = self.ctx.memory(|memory| memory.focused().is_some());
 +        let arrow = matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight);
++        if let Some((_, kind)) = self.picked_number() {
++            if let Some(press) = number_press(self.changing, kind == egui::WidgetType::Slider, key) {
++                match press {
++                    NumberPress::Move(direction) => self.moving = Some(direction),
++                    NumberPress::Key(key) => self.keys.push(key),
++                    NumberPress::Changing(on) => self.changing = on,
++                    NumberPress::Nothing => {}
++                }
++                return;
++            }
++        }
 +        match (picked, arrow) {
 +            (false, true) => self.keys.push(egui::Key::Tab),
 +            (false, false) => {}
@@ -8231,9 +8655,28 @@ index c35a919..968a3c7 100644
 +        }
 +    }
 +
++    /// the number setting that's picked now
++    fn picked_number(&self) -> Option<(egui::Id, egui::WidgetType)> {
++        self.number.filter(|(id, _)| self.ctx.memory(|memory| memory.focused()) == Some(*id))
++    }
++
++    /// is a controller changing a number now
++    pub fn changing(&self) -> bool {
++        self.changing && self.picked_number().is_some()
++    }
++
++    /// a controller's B while it changes a number: done w/ it, true when there was one
++    pub fn done_changing(&mut self) -> bool {
++        let was = self.changing();
++        self.changing = false;
++        was
++    }
++
      /// runs the interface for a frame and returns what to draw
-     pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+-    pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
 -        let input = self.state.take_egui_input(window);
+-        let mut output = self.ctx.run_ui(input, ui);
++    pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
 +        let mut input = self.state.take_egui_input(window);
 +        // one a frame, egui moves once each
 +        if !self.keys.is_empty() {
@@ -8242,11 +8685,77 @@ index c35a919..968a3c7 100644
 +                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
 +            }
 +        }
-         let mut output = self.ctx.run_ui(input, ui);
++        let moving = self.moving.take();
++        let mut output = self.ctx.run_ui(input, |root| {
++            // egui forgets it at the start of a frame, so it's told inside one
++            if let Some(direction) = moving {
++                root.ctx().memory_mut(|memory| memory.move_focus(direction));
++            }
++            ui(root);
++        });
++        // what got picked, w/ its kind, only comes w/ the event
++        let focused = self.ctx.memory(|memory| memory.focused());
++        for event in &output.platform_output.events {
++            if let (egui::output::OutputEvent::FocusGained(info), Some(id)) = (event, focused) {
++                self.number = matches!(info.typ, egui::WidgetType::Slider | egui::WidgetType::DragValue).then_some((id, info.typ));
++                self.changing = false;
++            }
++        }
          self.state.handle_platform_output(window, output.platform_output);
          let pixels_per_point = output.pixels_per_point;
+         let size = window.inner_size();
+@@ -208,3 +292,49 @@ mod tests {
+         assert_eq!(first_drawing('A', [latin.clone()]), Some(latin));
+     }
+ }
++
++/// what a controller's press does on a number
++#[derive(Debug, PartialEq)]
++enum NumberPress {
++    Move(egui::FocusDirection),
++    Key(egui::Key),
++    Changing(bool),
++    Nothing,
++}
++
++/// w/ a number picked: arrows go on to the next setting till A starts changing it, then left and right change it and
++/// A is done w/ it. None when it's nothing special
++fn number_press(changing: bool, slider: bool, key: egui::Key) -> Option<NumberPress> {
++    use egui::{FocusDirection, Key};
++    Some(match (changing, key) {
++        (false, Key::ArrowUp) => NumberPress::Move(FocusDirection::Up),
++        (false, Key::ArrowDown) => NumberPress::Move(FocusDirection::Down),
++        (false, Key::ArrowLeft) => NumberPress::Move(FocusDirection::Left),
++        (false, Key::ArrowRight) => NumberPress::Move(FocusDirection::Right),
++        (on, Key::Enter) => NumberPress::Changing(!on),
++        // the number beside a slider goes up and down, not left and right
++        (true, Key::ArrowLeft) => NumberPress::Key(if slider { Key::ArrowLeft } else { Key::ArrowDown }),
++        (true, Key::ArrowRight) => NumberPress::Key(if slider { Key::ArrowRight } else { Key::ArrowUp }),
++        (true, Key::ArrowUp | Key::ArrowDown) => NumberPress::Nothing,
++        _ => return None,
++    })
++}
++
++#[cfg(test)]
++mod number_tests {
++    use super::*;
++    use egui::{FocusDirection, Key};
++
++    #[test]
++    fn a_number_only_changes_after_a() {
++        for slider in [true, false] {
++            assert_eq!(number_press(false, slider, Key::ArrowDown), Some(NumberPress::Move(FocusDirection::Down)));
++            assert_eq!(number_press(false, slider, Key::ArrowRight), Some(NumberPress::Move(FocusDirection::Right)));
++            assert_eq!(number_press(false, slider, Key::Enter), Some(NumberPress::Changing(true)));
++            assert_eq!(number_press(true, slider, Key::ArrowDown), Some(NumberPress::Nothing));
++            assert_eq!(number_press(true, slider, Key::Enter), Some(NumberPress::Changing(false)));
++        }
++        assert_eq!(number_press(true, true, Key::ArrowRight), Some(NumberPress::Key(Key::ArrowRight)));
++        assert_eq!(number_press(true, false, Key::ArrowRight), Some(NumberPress::Key(Key::ArrowUp)));
++    }
++}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..9bccc54 100644
+index 301e984..ea6cef8 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -15,13 +15,17 @@ mod pro_controller;
@@ -8445,7 +8954,21 @@ index 301e984..9bccc54 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -599,7 +713,10 @@ impl ApplicationHandler for App {
+@@ -578,6 +692,13 @@ impl ApplicationHandler for App {
+             && !self.menus.over_game();
+         // a Tab held down keeps repeating over a message too
+         let withheld = tab && (in_game || (repeat && self.game.is_some()));
++        // the first arrow in the menus picks the first thing there, as a controller's does
++        if let (WindowEvent::KeyboardInput { event, .. }, true, Some(gui)) = (&event, self.menus.over_game() && !self.menus.rebinding_any(), &mut self.gui) {
++            let arrow = matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight));
++            if arrow && event.state.is_pressed() && !event.repeat {
++                gui.pick_first();
++            }
++        }
+         let consumed = match (&mut self.gui, &self.window) {
+             (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
+             _ => false,
+@@ -599,7 +720,10 @@ impl ApplicationHandler for App {
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
              WindowEvent::MouseInput { state, button, .. } => {
@@ -8457,7 +8980,7 @@ index 301e984..9bccc54 100644
                      self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.touch();
                  }
-@@ -610,10 +727,57 @@ impl ApplicationHandler for App {
+@@ -610,10 +734,57 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::CursorMoved { position, .. } => {
@@ -8515,7 +9038,29 @@ index 301e984..9bccc54 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -781,6 +945,7 @@ impl App {
+@@ -740,7 +911,21 @@ impl App {
+             }
+             None => None,
+         };
++        // the recompiled code may be in the user's own folder, from b4 RecompLauncher or portable mode
++        let program_id = zakuro_fs::Title::load(path).ok().map(|title| title.program_id());
++        if let (Some(id), true) = (program_id, config.find_recompiled) {
++            portable::bring_library(id, std::fs::metadata(path).map_or(0, |meta| meta.len()));
++        }
++        // what an earlier version left behind
++        if let (Some(id), false) = (program_id, self.jobs.iter().any(|job| !job.stage().finished())) {
++            if let Some(library) = zakuro_core::recompiled::installed(id) {
++                std::thread::spawn(move || recompile::tidy(&library, id));
++            }
++        }
++        let missing = config.find_recompiled && program_id.is_some_and(|id| zakuro_core::recompiled::installed(id).is_none());
+         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
++        // code given by hand (--recompiled) counts too
++        let missing = missing && system.recompiled.is_none();
+         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
+         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
+         let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
+@@ -781,6 +966,7 @@ impl App {
              self.menus.message = Some(notes.join("\n\n"));
          }
          self.game = Some(game);
@@ -8523,7 +9068,24 @@ index 301e984..9bccc54 100644
          // the new game's cameras see what the settings say, and it plays in the room the player's in
          self.camera = None;
          self.apply_camera();
-@@ -836,9 +1001,11 @@ impl App {
+@@ -794,6 +980,16 @@ impl App {
+         self.keyboard.release();
+         self.paused = false;
+         self.next_frame = Instant::now();
++        // started from a launcher that lost the recompiled code: it's made again while the game's played, the slow way till then
++        if let (true, Some(program_id), true, None) = (missing, program_id, self.options.rom.is_some(), self.options.headless) {
++            self.recompile(vec![Wanted { program_id, path: path.to_owned() }], false);
++            if self.jobs.iter().any(|job| job.program_id == program_id && !job.stage().finished()) {
++                log::info!("the recompiled code is missing, making it again in the background");
++                self.menus.message = Some(
++                    "The game's code isn't converted for this PC yet, so the game runs slowly for now. That's happening in the background, once, and takes about 20 minutes. You can play meanwhile, or press Esc to see how far it is.".to_owned(),
++                );
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -836,9 +1032,11 @@ impl App {
          if let (true, Some(index)) = (pressed, self.menus.rebinding) {
              self.menus.rebinding = None;
              if code != KeyCode::Escape {
@@ -8538,7 +9100,7 @@ index 301e984..9bccc54 100644
                  self.apply_settings();
              }
              return;
-@@ -847,6 +1014,43 @@ impl App {
+@@ -847,20 +1045,66 @@ impl App {
              // fast forward while it's held
              self.fast_forward_key = pressed && self.game.is_some();
          }
@@ -8582,7 +9144,13 @@ index 301e984..9bccc54 100644
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
-@@ -854,13 +1058,17 @@ impl App {
+-                    self.menus.menu_open = !self.menus.menu_open;
++                    // one window at a time: what was opened from the menu, then the menu
++                    if self.menus.over_game() {
++                        self.menus.back();
++                    } else {
++                        self.menus.menu_open = true;
++                    }
                      self.keyboard.release();
                      return;
                  }
@@ -8604,7 +9172,7 @@ index 301e984..9bccc54 100644
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
                  _ => {}
-@@ -880,34 +1088,257 @@ impl App {
+@@ -880,34 +1124,269 @@ impl App {
          }
      }
  
@@ -8665,7 +9233,8 @@ index 301e984..9bccc54 100644
 +        self.paused = !self.paused;
 +        log::info!("{}", if self.paused { "paused" } else { "resumed" });
 +        if self.game.is_some() {
-+            self.menus.toast = Some((if self.paused { "Paused" } else { "Not paused" }.to_owned(), Instant::now()));
++            // going on again shows by itself
++            self.menus.toast = self.paused.then(|| ("Paused".to_owned(), Instant::now()));
 +        }
 +    }
 +
@@ -8681,6 +9250,8 @@ index 301e984..9bccc54 100644
 +            Button::DPadLeft => gui.press(egui::Key::ArrowLeft),
 +            Button::DPadRight => gui.press(egui::Key::ArrowRight),
 +            Button::South => gui.press(egui::Key::Enter),
++            // B is done w/ the number being changed first
++            Button::East if gui.done_changing() => {}
 +            Button::East => self.menus.back(),
 +            _ => {}
 +        }
@@ -8793,11 +9364,20 @@ index 301e984..9bccc54 100644
 +            self.menus.toast = Some((notice, Instant::now()));
 +        }
 +        // the two buttons that pause, whichever comes last
-+        let pause = gamepad::PAUSES.get(usize::from(self.settings.pad_pause)).copied().flatten();
-+        let both = pause.is_some_and(|(first, second)| {
-+            let down = |button: gilrs::Button| pressed.contains(&button) || self.gamepads.holding(button);
-+            (pressed.contains(&first) && down(second)) || (pressed.contains(&second) && down(first))
-+        });
++        let together = |pair: u8| {
++            gamepad::PAUSES.get(usize::from(pair)).copied().flatten().is_some_and(|(first, second)| {
++                let down = |button: gilrs::Button| pressed.contains(&button) || self.gamepads.holding(button);
++                (pressed.contains(&first) && down(second)) || (pressed.contains(&second) && down(first))
++            })
++        };
++        let both = together(self.settings.pad_pause);
++        // the Esc menu's own two open and close it
++        if together(self.settings.pad_menu) && self.game.is_some() && !self.pad_panel.open && self.menus.rebinding_pad.is_none() {
++            self.menus.menu_open = !self.menus.menu_open;
++            self.keyboard.release();
++            self.menu_held = zakuro_core::services::hid::PadState::all();
++            return;
++        }
 +        let pauses = both && self.game.is_some() && !self.menus.over_game() && !self.pad_panel.open && self.menus.rebinding_pad.is_none();
 +        if pauses {
 +            self.toggle_pause();
@@ -8870,7 +9450,7 @@ index 301e984..9bccc54 100644
              return;
          };
          let x = self.cursor.0 - bottom.x;
-@@ -984,6 +1415,8 @@ impl App {
+@@ -984,6 +1463,8 @@ impl App {
          self.apply_microphone();
          self.keyboard.set_keys(self.settings.keys.clone());
          self.gamepads.set_buttons(self.settings.pad.clone());
@@ -8879,7 +9459,7 @@ index 301e984..9bccc54 100644
          self.apply_volume();
          self.apply_layout();
      }
-@@ -1036,8 +1469,26 @@ impl App {
+@@ -1036,8 +1517,26 @@ impl App {
          }
      }
  
@@ -8906,7 +9486,7 @@ index 301e984..9bccc54 100644
          if let Some(backend) = &mut self.backend {
              backend.set_top_width(self.active.top_shape.width());
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -1049,8 +1500,13 @@ impl App {
+@@ -1049,8 +1548,13 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -8921,7 +9501,7 @@ index 301e984..9bccc54 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1066,7 +1522,12 @@ impl App {
+@@ -1066,7 +1570,12 @@ impl App {
  
      /// the window size that fits the screens at the chosen scale
      fn window_size(&self) -> winit::dpi::Size {
@@ -8935,7 +9515,7 @@ index 301e984..9bccc54 100644
          let (width, height) = match self.orientation.screen_orientation().is_portrait() {
              true => (height, width),
              false => (width, height)
-@@ -1352,12 +1813,17 @@ impl App {
+@@ -1352,12 +1861,17 @@ impl App {
  
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
@@ -8955,7 +9535,15 @@ index 301e984..9bccc54 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1448,7 +1914,17 @@ impl App {
+@@ -1384,6 +1898,7 @@ impl App {
+         }
+ 
+         self.next_frame += FRAME_TIME;
++        self.next_frame += FRAME_TIME * film_slow();
+         if fast {
+             self.next_frame = match self.options.fast_forward {
+                 // n frames in one frame's time, never more than a frame behind
+@@ -1448,7 +1963,17 @@ impl App {
              Some(replay) => replay.input(game.frame),
              // with --focus-pad, a window in front of the game keeps the controller
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
@@ -8974,7 +9562,7 @@ index 301e984..9bccc54 100644
          };
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
-@@ -1456,6 +1932,29 @@ impl App {
+@@ -1456,6 +1981,29 @@ impl App {
          }
          game.system.set_input(input);
          let outcome = game.system.run_frame();
@@ -9004,7 +9592,15 @@ index 301e984..9bccc54 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1664,6 +2163,304 @@ impl App {
+@@ -1467,6 +2015,7 @@ impl App {
+         }
+         game.count_frame();
+         let sound = game.system.take_audio();
++        keep_sound(&sound);
+         // fast forward plays no sound, there's too much of it too soon
+         if let (Some(audio), false) = (&self.audio, self.fast_forwarding) {
+             audio.push(&sound);
+@@ -1664,6 +2213,314 @@ impl App {
          Some(zakuro_core::cheats::path(self.data_dir.as_ref()?, program_id))
      }
  
@@ -9050,15 +9646,16 @@ index 301e984..9bccc54 100644
 +            }
 +            (_, Some(Page::Pad)) => {
 +                let style = self.settings.pad_style;
-+                let kind = gamepad::STYLES.get(usize::from(style)).copied().unwrap_or(gamepad::STYLES[0]);
++                let kind = gamepad::style_name(style);
 +                let mut rows = vec![
 +                    Row::new(
-+                        "Controller",
++                        "Controller layout",
 +                        Some(format!("{kind}{}", if self.settings.pad.has_style(style) { "" } else { " (changed)" })),
-+                        "Puts A, B, X and Y where your controller has them and calls the buttons by its names. Nintendo keeps the 3DS's places, Xbox its letters, and on PlayStation the cross is A.",
++                        "Auto calls the buttons what the controller you use calls them, and keeps them in the 3DS's places. The others also put A, B, X and Y where that controller has them: Xbox by its letters, on PlayStation the cross is A.",
 +                    )
 +                    .does(Act::PadStyle),
 +                    Row::new("Pause", Some(gamepad::pause_name(self.settings.pad_pause)), "Press both together to pause the game and go on again, like F1 on the keyboard.").does(Act::PadPause),
++                    Row::new("Esc menu", Some(gamepad::pause_name(self.settings.pad_menu)), "Press both together to open the Esc menu and close it again. The Home button does too, where the PC passes it on.").does(Act::PadMenu),
 +                ];
 +                let mut pad = self.settings.pad.clone();
 +                rows.extend(pad.all_mut().into_iter().enumerate().map(|(index, (name, button))| {
@@ -9231,14 +9828,23 @@ index 301e984..9bccc54 100644
 +                self.save_cheats();
 +                said = Some("All cheats off".to_owned());
 +            }
-+            Act::PadStyle | Act::PadPause => {
++            Act::PadStyle | Act::PadPause | Act::PadMenu => {
 +                let next = |at: u8, count: usize| (i32::from(at) + if step == 0 { 1 } else { step }).rem_euclid(count as i32) as u8;
 +                if act == Act::PadStyle {
 +                    let style = next(self.settings.pad_style, gamepad::STYLES.len());
 +                    self.settings.pad_style = style;
 +                    self.settings.pad.set_style(style);
 +                } else {
-+                    self.settings.pad_pause = next(self.settings.pad_pause, gamepad::PAUSES.len());
++                    let (this, other) = match act {
++                        Act::PadMenu => (self.settings.pad_menu, self.settings.pad_pause),
++                        _ => (self.settings.pad_pause, self.settings.pad_menu),
++                    };
++                    // one pair can't do both
++                    let mut pair = next(this, gamepad::PAUSES.len());
++                    if pair != 0 && pair == other {
++                        pair = next(pair, gamepad::PAUSES.len());
++                    }
++                    *(if act == Act::PadMenu { &mut self.settings.pad_menu } else { &mut self.settings.pad_pause }) = pair;
 +                }
 +                self.apply_settings();
 +            }
@@ -9251,7 +9857,7 @@ index 301e984..9bccc54 100644
 +            }
 +            Act::PadUsual if step == 0 => {
 +                self.settings.pad = Default::default();
-+                (self.settings.pad_style, self.settings.pad_pause) = (0, 0);
++                (self.settings.pad_style, self.settings.pad_pause, self.settings.pad_menu) = (0, 0, 0);
 +                self.apply_settings();
 +                said = Some("The usual buttons are back".to_owned());
 +            }
@@ -9309,7 +9915,7 @@ index 301e984..9bccc54 100644
      /// writes the running game's cheats to their file
      fn save_cheats(&mut self) {
          let (Some(path), Some(game)) = (self.cheats_path(), &self.game) else { return };
-@@ -1683,6 +2480,7 @@ impl App {
+@@ -1683,6 +2540,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -9317,7 +9923,7 @@ index 301e984..9bccc54 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1700,12 +2498,39 @@ impl App {
+@@ -1700,12 +2558,39 @@ impl App {
          let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
@@ -9358,7 +9964,7 @@ index 301e984..9bccc54 100644
                      actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
                      if let Some(text) = &corner {
                          menus::corner(ui.ctx(), text);
-@@ -1725,6 +2550,9 @@ impl App {
+@@ -1725,6 +2610,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -9368,6 +9974,36 @@ index 301e984..9bccc54 100644
              actions.extend(menus.compiler_offer(ui.ctx()));
              menus.message(ui.ctx());
          });
+@@ -1848,3 +2736,29 @@ mod tests {
+         assert!(!skips_showing(false, true, true, 0), "paused");
+     }
+ }
++
++/// ZAKURO_FILM_SLOW=2 runs the game in the window at a third of its speed (2 frames' time more for each), so a film of it
++/// that's sped up again afterwards has every picture, also on a busy computer
++fn film_slow() -> u32 {
++    static MORE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MORE.get_or_init(|| std::env::var("ZAKURO_FILM_SLOW").ok().and_then(|more| more.parse().ok()).unwrap_or(0))
++}
++
++/// ZAKURO_RAW_AUDIO=file keeps what a game in the window played, 16-bit stereo, muted or not, and in file.time when each
++/// frame was done, in milliseconds since 1970, and how many samples there were by then: for films of it
++fn keep_sound(sound: &[[i16; 2]]) {
++    use std::io::Write;
++    static FILES: std::sync::OnceLock<Option<std::sync::Mutex<(std::fs::File, std::fs::File, usize)>>> = std::sync::OnceLock::new();
++    let files = FILES.get_or_init(|| {
++        let path = PathBuf::from(std::env::var_os("ZAKURO_RAW_AUDIO")?);
++        let times = std::fs::File::create(path.with_extension("time")).ok()?;
++        Some(std::sync::Mutex::new((std::fs::File::create(path).ok()?, times, 0)))
++    });
++    if let Some(mut files) = files.as_ref().and_then(|files| files.lock().ok()) {
++        let bytes: Vec<u8> = sound.iter().flatten().flat_map(|sample| sample.to_le_bytes()).collect();
++        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis());
++        files.2 += sound.len();
++        let line = format!("{now} {}\n", files.2);
++        let _ = files.0.write_all(&bytes).and_then(|()| files.1.write_all(line.as_bytes()));
++    }
++}
 diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
 index 8a5163d..8bd1675 100644
 --- a/crates/zakuro/src/main.rs
@@ -9381,10 +10017,19 @@ index 8a5163d..8bd1675 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..40af19c 100644
+index d3478f8..0680827 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -84,6 +84,13 @@ pub struct Menus {
+@@ -69,6 +69,8 @@ pub enum Action {
+ pub struct Menus {
+     /// the menu over a running game
+     pub menu_open: bool,
++    /// a window is open over that menu and was reached w/ keys or a controller: the menu lets go till it's closed
++    under: bool,
+     /// the cheats window, and the cheat being written in it
+     pub cheats_open: bool,
+     cheat_name: String,
+@@ -84,6 +86,13 @@ pub struct Menus {
      pub message: Option<String>,
      /// something to tell the user for a moment, over the game, and since when
      pub toast: Option<(String, std::time::Instant)>,
@@ -9398,10 +10043,15 @@ index d3478f8..40af19c 100644
      /// the slot states get saved to and loaded from, 1 to 9
      pub slot: u8,
      /// the multiplayer window, and the password typed in it
-@@ -199,6 +206,21 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
+@@ -199,6 +208,26 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
  }
  
  impl Menus {
++    /// is a key or a button being picked for a control
++    pub fn rebinding_any(&self) -> bool {
++        self.rebinding.is_some() || self.rebinding_pad.is_some()
++    }
++
 +    /// a controller's B: closes what's on top, the settings b4 the menu they were opened from
 +    pub fn back(&mut self) {
 +        if self.message.take().is_some() {
@@ -9420,7 +10070,7 @@ index d3478f8..40af19c 100644
      /// is something open that stops the game while it is
      pub fn over_game(&self) -> bool {
          self.menu_open || self.settings_open || self.game_settings.is_some()
-@@ -385,6 +407,33 @@ impl Menus {
+@@ -385,6 +414,33 @@ impl Menus {
  
      /// what goes over a running game, the menu when it's open and the frame rate when asked for
      #[allow(clippy::too_many_arguments)]
@@ -9454,7 +10104,7 @@ index d3478f8..40af19c 100644
      pub fn game(
          &mut self,
          ui: &mut egui::Ui,
-@@ -399,20 +448,21 @@ impl Menus {
+@@ -399,20 +455,21 @@ impl Menus {
      ) -> Vec<Action> {
          let mut actions = Vec::new();
          let ctx = ui.ctx().clone();
@@ -9484,7 +10134,13 @@ index d3478f8..40af19c 100644
          }
          if fast {
              egui::Area::new(egui::Id::new("fast forward"))
-@@ -436,6 +486,8 @@ impl Menus {
+@@ -432,73 +489,95 @@ impl Menus {
+                 });
+             });
+         }
++        let over = self.settings_open || self.game_settings.is_some() || self.cheats_open || self.multiplayer_open;
++        self.under = over && (self.under || ctx.memory(|memory| memory.focused().is_some()));
+         if !self.menu_open {
              return actions;
          }
          egui::Window::new("Paused")
@@ -9493,7 +10149,11 @@ index d3478f8..40af19c 100644
              .collapsible(false)
              .resizable(false)
              .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-@@ -444,61 +496,76 @@ impl Menus {
+             .show(&ctx, |ui| {
++                if self.under {
++                    ui.disable();
++                }
+                 ui.label(RichText::new(name).strong());
                  ui.label(RichText::new(if recompiled { "running its recompiled code" } else { "interpreted" }).weak());
                  ui.add_space(6.0);
                  let wide = |ui: &mut egui::Ui, text: &str| ui.add_sized([200.0, 28.0], egui::Button::new(text)).clicked();
@@ -9624,7 +10284,7 @@ index d3478f8..40af19c 100644
                  for job in jobs.iter().filter(|job| !job.stage().finished()) {
                      ui.separator();
                      ui.label(&job.name);
-@@ -730,6 +797,8 @@ impl Menus {
+@@ -730,6 +809,8 @@ impl Menus {
                  filter(ui, &mut settings.filter);
                  integer_scale(ui, &mut settings.integer_scale);
                  top_shape(ui, &mut settings.top_shape);
@@ -9633,7 +10293,13 @@ index d3478f8..40af19c 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -781,6 +850,28 @@ impl Menus {
+@@ -776,11 +857,34 @@ impl Menus {
+                 ui.separator();
+                 ui.heading("Sound");
+                 ui.add(egui::Slider::new(&mut settings.volume, 0.0..=1.0).text("Volume").show_value(false));
++                usual(ui, &mut settings.volume, Settings::default().volume);
+                 ui.checkbox(&mut settings.mute, "Mute");
+ 
                  ui.separator();
                  ui.heading("Interface");
                  ui.checkbox(&mut settings.show_fps, "Show the frame rate");
@@ -9662,7 +10328,16 @@ index d3478f8..40af19c 100644
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
-@@ -844,8 +935,10 @@ impl Menus {
+@@ -824,7 +928,7 @@ impl Menus {
+                 ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
+ 
+                 ui.separator();
+-                ui.heading("Controller");
++                ui.heading("Controller layout");
+                 egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+                     for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {
+                         ui.label(name);
+@@ -844,8 +948,10 @@ impl Menus {
                      self.rebinding_pad = None;
                  }
              });
@@ -9674,7 +10349,7 @@ index d3478f8..40af19c 100644
              self.rebinding = None;
              self.rebinding_pad = None;
          }
-@@ -1086,7 +1179,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+@@ -1086,7 +1192,7 @@ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
              }
          })
          .response
@@ -9683,7 +10358,7 @@ index d3478f8..40af19c 100644
  }
  
  fn stereo_3d(ui: &mut egui::Ui, value: &mut Stereo3d) {
-@@ -1147,6 +1240,15 @@ fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -
+@@ -1147,6 +1253,15 @@ fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -
      idle
  }
  
@@ -9699,6 +10374,24 @@ index d3478f8..40af19c 100644
  /// a recompile's progress bar w/ where it is
  fn progress(ui: &mut egui::Ui, job: &Job) {
      let stage = job.stage();
+@@ -1174,6 +1289,17 @@ pub fn key_name(key: KeyCode) -> String {
+     name
+ }
+ 
++/// a button that puts a number back to how it came, only there when it isn't
++fn usual<N: PartialEq + Copy + std::fmt::Display + From<u8>>(ui: &mut egui::Ui, value: &mut N, usual: N) {
++    if *value != usual {
++        // 1 is how the game has it, other numbers say something
++        let label = if usual == N::from(1) { "Back to normal".to_owned() } else { format!("Back to the usual {usual}") };
++        if ui.small_button(label).clicked() {
++            *value = usual;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/crates/zakuro/src/mlss.rs b/crates/zakuro/src/mlss.rs
 new file mode 100644
 index 0000000..18a5d50
@@ -10440,10 +11133,10 @@ index 0000000..18a5d50
 +}
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 new file mode 100644
-index 0000000..37bbced
+index 0000000..20a0a83
 --- /dev/null
 +++ b/crates/zakuro/src/pad_panel.rs
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,544 @@
 +//! the menu over the game, F2 or the left stick's click held half a second opens it: the settings in groups, the game's
 +//! cheats, save states and the program itself. Made for a controller, a keyboard, a mouse or a finger:
 +//! LB and RB (Q and E) go from one tab to the other, the d-pad or the stick moves, A picks, B goes back
@@ -10510,6 +11203,8 @@ index 0000000..37bbced
 +    /// the kind of controller, and the two buttons that pause
 +    PadStyle,
 +    PadPause,
++    /// and the two that open the Esc menu
++    PadMenu,
 +    SaveSlot,
 +    LoadSlot(u8),
 +    Pause,
@@ -10576,7 +11271,7 @@ index 0000000..37bbced
 +        self.value.is_some()
 +            && matches!(
 +                self.act,
-+                Act::FileCheat(_) | Act::Setting(_) | Act::PadStyle | Act::PadPause | Act::SaveSlot
++                Act::FileCheat(_) | Act::Setting(_) | Act::PadStyle | Act::PadPause | Act::PadMenu | Act::SaveSlot
 +            )
 +    }
 +}
@@ -10988,10 +11683,10 @@ index 0000000..37bbced
 +}
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
 new file mode 100644
-index 0000000..0c6b2a1
+index 0000000..28fed42
 --- /dev/null
 +++ b/crates/zakuro/src/portable.rs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,90 @@
 +//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
 +//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
 +//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
@@ -11005,6 +11700,38 @@ index 0000000..0c6b2a1
 +
 +/// the name of the folder next to the program that turns portable mode on
 +pub const FOLDER: &str = "portable";
++
++/// the user's own folder for data, b4 setup pointed everything somewhere else
++static USUAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
++
++/// a game recompiled b4, started w/o RecompLauncher or portable mode, needs no new recompile in this folder:
++/// its library is copied over when there's none here and it was made from a game file of this size. true when it was
++pub fn bring_library(program_id: u64, game_size: u64) -> bool {
++    let Some(usual) = USUAL.get() else { return false };
++    let Some(here) = zakuro_core::recompiled::library_path(program_id).filter(|here| !here.exists()) else { return false };
++    let Some((name, folder)) = here.file_name().zip(here.parent()) else { return false };
++    let there = usual.join("3dsrecomp").join(name);
++    let made_from = std::fs::read_to_string(there.with_extension("built-with")).unwrap_or_default();
++    if there == here || !made_from.contains(&format!("|game {game_size}|")) || zakuro_core::recompiled::outdated(&there) {
++        return false;
++    }
++    let copy = || -> std::io::Result<()> {
++        std::fs::create_dir_all(folder)?;
++        for extension in ["hints", "built-with"] {
++            let _ = std::fs::copy(there.with_extension(extension), here.with_extension(extension));
++        }
++        // whole or not at all
++        let partial = here.with_extension("copying");
++        std::fs::copy(&there, &partial)?;
++        std::fs::rename(&partial, &here)?;
++        std::fs::write(folder.join("recompiled.done"), format!("{program_id:016X}"))
++    };
++    match copy() {
++        Ok(()) => log::info!("copied the recompiled code from {}", there.display()),
++        Err(error) => log::warn!("could not copy the recompiled code from {}, {error}", there.display()),
++    }
++    here.exists()
++}
 +
 +/// the folder RecompLauncher gives a game for everything it writes ({data}), when it started Zakuro. it wins over
 +/// portable mode, as RecompLauncher's guide asks
@@ -11039,6 +11766,9 @@ index 0000000..0c6b2a1
 +    } else {
 +        (&["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"], &["TMPDIR"])
 +    };
++    if let Some(usual) = std::env::var_os(places[0]).filter(|usual| !usual.is_empty()) {
++        let _ = USUAL.set(PathBuf::from(usual));
++    }
 +    for name in places {
 +        std::env::set_var(name, &dir);
 +    }
@@ -11365,13 +12095,64 @@ index 76f13aa..796cf80 100644
      fn pro_controllers_are_told_by_ids_or_name() {
          assert!(is_pro_controller(Some(NINTENDO), Some(PRO_CONTROLLER), "Wireless Gamepad"));
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..4b99572 100644
+index 6d8b6b7..ffc9b62 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -150,6 +150,73 @@ impl Job {
+@@ -115,6 +115,11 @@ impl Job {
+                 let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
+                 std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
+             });
++            // one w/o mods is what the command line's build makes
++            let modded = data_dir.as_deref().is_some_and(|data_dir| zakuro_core::mods::present(data_dir, program_id));
++            if let (Ok(library), false) = (&result, modded) {
++                finished(library, program_id, &built_from(&rom, update.as_deref()));
++            }
+             if let Ok(mut state) = progress.lock() {
+                 state.stage = match result {
+                     Ok(_) => Stage::Done,
+@@ -150,6 +155,106 @@ impl Job {
      }
  }
  
++/// what a library's built from, kept beside it
++fn built_from(rom: &Path, update: Option<&Path>) -> String {
++    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
++    format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.map_or(0, size))
++}
++
++/// notes beside a finished library what it's from, and that it's there: one name whatever the game's region,
++/// for launchers that check a file is there (RecompLauncher's "done")
++fn finished(library: &Path, program_id: u64, from: &str) {
++    let _ = std::fs::write(library.with_extension("built-with"), from);
++    let _ = std::fs::write(library.with_file_name("recompiled.done"), format!("{program_id:016X}"));
++    tidy(library, program_id);
++}
++
++/// takes away the C and object files a finished library was made from, a few hundred MB nothing reads again
++pub fn tidy(library: &Path, program_id: u64) {
++    let made_from = library.with_file_name(format!("{program_id:016X}"));
++    if library.is_file() && made_from.join("code000.c").is_file() {
++        if let Err(error) = std::fs::remove_dir_all(&made_from) {
++            log::warn!("could not take away {}, {error}", made_from.display());
++        }
++    }
++    if let (true, Some(own)) = (library.is_file(), crate::portable::folder()) {
++        take_away_cache(&own);
++    }
++}
++
++/// takes away what Zig keeps to build faster the next time, a GB and more, out of a folder of our own (portable mode or
++/// RecompLauncher's). The user's own folder may have one other programs use, so that one stays
++fn take_away_cache(own: &Path) {
++    let cache = own.join("zig");
++    // only what looks like Zig's: it has these in it and no compiler
++    if ["o", "h", "z"].iter().any(|name| cache.join(name).is_dir()) && !cache.join("zig.exe").exists() && !cache.join("zig").exists() {
++        if let Err(error) = std::fs::remove_dir_all(&cache) {
++            log::warn!("could not take away all of {}, {error}", cache.display());
++        }
++    }
++}
++
 +/// recompiles the game at rom right here, w/ the update found beside it, for the command line
 +pub fn now(rom: &Path, given: Option<&Path>, download_compiler: bool) -> Result<(), String> {
 +    let program_id = zakuro_fs::Title::load(rom).map_err(|error| error.to_string())?.program_id();
@@ -11379,13 +12160,13 @@ index 6d8b6b7..4b99572 100644
 +    let update = given.map(Path::to_owned).or_else(beside);
 +    println!("recompiling {program_id:016X}, update: {update:?}");
 +    // what it's built from, kept beside the library: the same again needs no new build (RecompLauncher runs this after every release)
-+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
-+    let from = format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.as_deref().map_or(0, size));
++    let from = built_from(rom, update.as_deref());
 +    let installed = zakuro_core::recompiled::library_path(program_id);
 +    let stamp = installed.as_ref().map(|dll| dll.with_extension("built-with"));
 +    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
 +        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
 +            println!("progress 1 Already built");
++            tidy(dll, program_id);
 +            if let Some(done) = dll.parent().map(|dir| dir.join("recompiled.done")) {
 +                let _ = std::fs::write(done, format!("{program_id:016X}"));
 +            }
@@ -11428,13 +12209,7 @@ index 6d8b6b7..4b99572 100644
 +    let stop = AtomicBool::new(false);
 +    let path = recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events)?;
 +    println!("installed {}", path.display());
-+    if let Some(stamp) = path.parent().map(|dir| dir.join(format!("{program_id:016X}.built-with"))) {
-+        let _ = std::fs::write(stamp, &from);
-+    }
-+    // one name whatever the game's region, for launchers that check a file is there (RecompLauncher's "done")
-+    if let Some(done) = path.parent().map(|dir| dir.join("recompiled.done")) {
-+        let _ = std::fs::write(done, format!("{program_id:016X}"));
-+    }
++    finished(&path, program_id, &from);
 +    println!("progress 1 Done");
 +    Ok(())
 +}
@@ -11442,8 +12217,29 @@ index 6d8b6b7..4b99572 100644
  /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
  #[allow(clippy::too_many_arguments)]
  fn recompile(
+@@ -273,6 +378,20 @@ mod tests {
+     use super::*;
+     use zakuro_fs::romfs_build::{self, BuildFile};
+ 
++    #[test]
++    fn only_zigs_cache_is_taken_away() {
++        let own = std::env::temp_dir().join(format!("zakuro-cache-test-{}", std::process::id()));
++        std::fs::create_dir_all(own.join("zig").join("o")).unwrap();
++        std::fs::create_dir_all(own.join("zakuro").join("saves")).unwrap();
++        take_away_cache(&own);
++        assert!(!own.join("zig").exists() && own.join("zakuro").join("saves").is_dir());
++        // a folder named zig w/ something else in it stays
++        std::fs::create_dir_all(own.join("zig").join("mine")).unwrap();
++        take_away_cache(&own);
++        assert!(own.join("zig").join("mine").is_dir());
++        std::fs::remove_dir_all(&own).unwrap();
++    }
++
+     #[test]
+     fn the_build_moves_the_stage_along() {
+         let generated = Event::Generated { files: 279, bytes: 1, overrides: 0 };
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..b906300 100644
+index 5f8d429..06553d4 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -26,10 +26,13 @@ pub enum Screens {
@@ -11599,7 +12395,7 @@ index 5f8d429..b906300 100644
      /// every binding w/ the name it goes by, to show and change them
      pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 14] {
          [
-@@ -560,18 +657,49 @@ pub struct Settings {
+@@ -560,18 +657,51 @@ pub struct Settings {
      pub stereo: Stereo3d,
      /// how deep games draw the 3D, the console's slider, 0 to 100
      pub depth_3d: u32,
@@ -11646,10 +12442,12 @@ index 5f8d429..b906300 100644
 +    pub pad_style: u8,
 +    /// the two controller buttons that pause together, by their place in gamepad::PAUSES, 0 is off
 +    pub pad_pause: u8,
++    /// the two that open and close the Esc menu, the same way
++    pub pad_menu: u8,
      /// the enhancements turned on, by name, for each game by its title id
      pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
      /// what each game has of its own, by its title id
-@@ -593,6 +721,26 @@ pub struct Settings {
+@@ -593,6 +723,26 @@ pub struct Settings {
      pub room_port: u16,
  }
  
@@ -11676,7 +12474,7 @@ index 5f8d429..b906300 100644
  impl Default for Settings {
      fn default() -> Self {
          Settings {
-@@ -612,14 +760,27 @@ impl Default for Settings {
+@@ -612,14 +762,28 @@ impl Default for Settings {
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
              depth_3d: 50,
@@ -11701,10 +12499,11 @@ index 5f8d429..b906300 100644
              pad: PadButtons::default(),
 +            pad_style: 0,
 +            pad_pause: 0,
++            pad_menu: 0,
              enhancements: std::collections::BTreeMap::new(),
              per_game: std::collections::BTreeMap::new(),
              camera: CameraSource::Webcam,
-@@ -749,6 +910,25 @@ fn path() -> Option<PathBuf> {
+@@ -749,6 +913,25 @@ fn path() -> Option<PathBuf> {
  mod tests {
      use super::*;
  
