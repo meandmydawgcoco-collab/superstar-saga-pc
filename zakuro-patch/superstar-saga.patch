@@ -8580,24 +8580,29 @@ index 8547446..8b453ce 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
-index c35a919..c732416 100644
+index c35a919..633f8df 100644
 --- a/crates/zakuro/src/gui.rs
 +++ b/crates/zakuro/src/gui.rs
-@@ -9,6 +9,13 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+@@ -9,6 +9,18 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
  
  pub struct Gui {
      pub ctx: egui::Context,
 +    /// keys a controller stands in for, given to egui w/ its next frame
-+    keys: Vec<egui::Key>,
++    keys: Vec<(egui::Key, egui::Modifiers)>,
++    /// the list that's open: what opened it, and what was picked in it last
++    list: Option<(Option<egui::Id>, Option<egui::Id>)>,
 +    /// where a controller moves to next, past a number w/o changing it
 +    moving: Option<egui::FocusDirection>,
 +    /// the number that's picked, and is it being changed: a controller's A starts and ends that
 +    number: Option<(egui::Id, egui::WidgetType)>,
 +    changing: bool,
++    /// what was picked after the last frame, and what the next one picks again so egui says what kind of thing it is
++    picked: Option<egui::Id>,
++    again: Option<egui::Id>,
      state: egui_winit::State,
  }
  
-@@ -16,6 +23,15 @@ impl Gui {
+@@ -16,6 +28,15 @@ impl Gui {
      pub fn new(window: &Window) -> Gui {
          let ctx = egui::Context::default();
          ctx.set_fonts(fonts(system_fonts()));
@@ -8613,35 +8618,48 @@ index c35a919..c732416 100644
          let state = egui_winit::State::new(
              ctx.clone(),
              ViewportId::ROOT,
-@@ -24,7 +40,7 @@ impl Gui {
+@@ -24,7 +45,7 @@ impl Gui {
              None,
              Some(8192),
          );
 -        Gui { ctx, state }
-+        Gui { ctx, keys: Vec::new(), moving: None, number: None, changing: false, state }
++        Gui { ctx, keys: Vec::new(), list: None, moving: None, number: None, changing: false, picked: None, again: None, state }
      }
  
      /// hands egui an event, true when it wants it for itself
-@@ -41,10 +57,78 @@ impl Gui {
+@@ -41,10 +62,157 @@ impl Gui {
          self.ctx.egui_wants_pointer_input()
      }
  
 +    /// picks the first thing there when nothing is
 +    pub fn pick_first(&mut self) {
-+        if self.keys.is_empty() && self.ctx.memory(|memory| memory.focused().is_none()) {
-+            self.keys.push(egui::Key::Tab);
++        if self.keys.is_empty() && self.focused().is_none() {
++            self.push(egui::Key::Tab);
 +        }
++    }
++
++    fn push(&mut self, key: egui::Key) {
++        self.keys.push((key, egui::Modifiers::NONE));
 +    }
 +
 +    /// presses a key for a controller. w/ nothing picked yet the first press picks the first thing there
 +    pub fn press(&mut self, key: egui::Key) {
-+        let picked = self.ctx.memory(|memory| memory.focused().is_some());
++        let picked = self.focused().is_some();
++        // in an open list, arrows would go to what's behind it, but what's in it always comes next
++        if self.list.is_some() {
++            match key {
++                egui::Key::ArrowDown | egui::Key::ArrowRight => self.push(egui::Key::Tab),
++                egui::Key::ArrowUp | egui::Key::ArrowLeft => self.keys.push((egui::Key::Tab, egui::Modifiers::SHIFT)),
++                _ => self.push(key),
++            }
++            return;
++        }
 +        let arrow = matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight);
 +        if let Some((_, kind)) = self.picked_number() {
 +            if let Some(press) = number_press(self.changing, kind == egui::WidgetType::Slider, key) {
 +                match press {
 +                    NumberPress::Move(direction) => self.moving = Some(direction),
-+                    NumberPress::Key(key) => self.keys.push(key),
++                    NumberPress::Key(key) => self.push(key),
 +                    NumberPress::Changing(on) => self.changing = on,
 +                    NumberPress::Nothing => {}
 +                }
@@ -8649,15 +8667,20 @@ index c35a919..c732416 100644
 +            }
 +        }
 +        match (picked, arrow) {
-+            (false, true) => self.keys.push(egui::Key::Tab),
++            (false, true) => self.push(egui::Key::Tab),
 +            (false, false) => {}
-+            _ => self.keys.push(key),
++            _ => self.push(key),
 +        }
++    }
++
++    /// what's picked now, also while it's about to be picked again
++    fn focused(&self) -> Option<egui::Id> {
++        self.again.or_else(|| self.ctx.memory(|memory| memory.focused()))
 +    }
 +
 +    /// the number setting that's picked now
 +    fn picked_number(&self) -> Option<(egui::Id, egui::WidgetType)> {
-+        self.number.filter(|(id, _)| self.ctx.memory(|memory| memory.focused()) == Some(*id))
++        self.number.filter(|(id, _)| self.focused() == Some(*id))
 +    }
 +
 +    /// is a controller changing a number now
@@ -8665,11 +8688,52 @@ index c35a919..c732416 100644
 +        self.changing && self.picked_number().is_some()
 +    }
 +
-+    /// a controller's B while it changes a number: done w/ it, true when there was one
++    /// a controller's B while it changes a number or a list's open: done w/ it, true when there was one
 +    pub fn done_changing(&mut self) -> bool {
++        if self.list.is_some() {
++            egui::Popup::close_all(&self.ctx);
++            return true;
++        }
 +        let was = self.changing();
 +        self.changing = false;
 +        was
++    }
++
++    /// what's picked stays in a list while it's open, and goes back to what opened it after
++    fn keep_in_list(&mut self, focused: Option<egui::Id>) {
++        let back = match (self.list, egui::Popup::is_any_open(&self.ctx)) {
++            (None, true) => {
++                self.list = Some((focused, None));
++                // opened by a controller, its first press should already show
++                if focused.is_some() {
++                    self.push(egui::Key::Tab);
++                }
++                return;
++            }
++            (Some((opener, last)), true) => {
++                let layer = |id: egui::Id| self.ctx.read_response(id).map(|response| response.layer_id);
++                if focused == opener {
++                    last
++                } else if focused.and_then(layer) != opener.and_then(layer) {
++                    self.list = Some((opener, focused));
++                    return;
++                } else {
++                    last.or(opener)
++                }
++            }
++            (Some((opener, _)), false) => {
++                self.list = None;
++                opener
++            }
++            (None, false) => return,
++        };
++        if let Some(back) = back {
++            if let Some(id) = focused {
++                self.ctx.memory_mut(|memory| memory.surrender_focus(id));
++            }
++            self.again = Some(back);
++            self.picked = Some(back);
++        }
 +    }
 +
      /// runs the interface for a frame and returns what to draw
@@ -8679,14 +8743,20 @@ index c35a919..c732416 100644
 +    pub fn frame(&mut self, window: &Window, mut ui: impl FnMut(&mut egui::Ui)) -> Overlay {
 +        let mut input = self.state.take_egui_input(window);
 +        // one a frame, egui moves once each
++        let mut chosen = false;
 +        if !self.keys.is_empty() {
-+            let key = self.keys.remove(0);
++            let (key, modifiers) = self.keys.remove(0);
++            chosen = key == egui::Key::Enter;
 +            for pressed in [true, false] {
-+                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
++                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
 +            }
 +        }
 +        let moving = self.moving.take();
++        let again = self.again.take();
 +        let mut output = self.ctx.run_ui(input, |root| {
++            if let Some(id) = again {
++                root.ctx().memory_mut(|memory| memory.request_focus(id));
++            }
 +            // egui forgets it at the start of a frame, so it's told inside one
 +            if let Some(direction) = moving {
 +                root.ctx().memory_mut(|memory| memory.move_focus(direction));
@@ -8695,16 +8765,30 @@ index c35a919..c732416 100644
 +        });
 +        // what got picked, w/ its kind, only comes w/ the event
 +        let focused = self.ctx.memory(|memory| memory.focused());
++        let mut told = again.is_some() && again == focused;
 +        for event in &output.platform_output.events {
 +            if let (egui::output::OutputEvent::FocusGained(info), Some(id)) = (event, focused) {
 +                self.number = matches!(info.typ, egui::WidgetType::Slider | egui::WidgetType::DragValue).then_some((id, info.typ));
 +                self.changing = false;
++                told = true;
 +            }
 +        }
++        // egui has no event for what an arrow moved to, only for what's picked within a frame: it's let go between two
++        // frames and picked again in the next, which can't be seen
++        if let (Some(id), false, true) = (focused, told, focused != self.picked) {
++            self.ctx.memory_mut(|memory| memory.surrender_focus(id));
++            self.again = Some(id);
++        }
++        self.picked = focused;
++        // egui only closes a list after a click
++        if chosen && self.list.is_some_and(|(_, last)| last.is_some()) {
++            egui::Popup::close_all(&self.ctx);
++        }
++        self.keep_in_list(focused);
          self.state.handle_platform_output(window, output.platform_output);
          let pixels_per_point = output.pixels_per_point;
          let size = window.inner_size();
-@@ -208,3 +292,49 @@ mod tests {
+@@ -208,3 +376,49 @@ mod tests {
          assert_eq!(first_drawing('A', [latin.clone()]), Some(latin));
      }
  }
